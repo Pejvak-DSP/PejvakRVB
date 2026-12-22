@@ -5,6 +5,7 @@ on:
     tags:
       - 'v*'
   pull_request:
+  workflow_dispatch:
 
 # Least privilege by default; only the release job may create releases.
 permissions:
@@ -1254,11 +1255,13 @@ jobs:
             PEJVAK-RVB-linux-x64.tar.gz
 
   # ==========================================================================
-  # Create GitHub Release
+  # Create / update GitHub Release from Windows + Linux artifacts.
+  # macOS is deliberately independent so a macOS runner outage cannot block
+  # the Windows/Linux release.
   # ==========================================================================
   release:
-    name: Create GitHub Release
-    needs: [test, test-windows, build-windows, build-macos, build-linux]
+    name: Create GitHub Release (Windows + Linux)
+    needs: [test, test-windows, build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -1268,27 +1271,29 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download all artifacts
+      - name: Download Windows artifact
         uses: actions/download-artifact@v5
         with:
-          path: artifacts
+          name: windows-bundle
+          path: artifacts/windows
 
-      - name: Collect release assets
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: linux-bundle
+          path: artifacts/linux
+
+      - name: Collect Windows and Linux release assets
         run: |
           mkdir -p release-assets
 
           expected=(
             "PEJVAK-RVB-windows-x64-setup.exe"
             "PEJVAK-RVB-windows-x64-portable.zip"
-            "PEJVAK-RVB-macos-universal.pkg"
-            "PEJVAK-RVB-macos-universal-portable.zip"
             "PEJVAK-RVB-linux-x64.deb"
             "PEJVAK-RVB-linux-x64.tar.gz"
           )
 
-          # Count each expected filename across all downloaded artifacts before
-          # copying anything. This prevents duplicate artifact names from
-          # silently overwriting each other.
           declare -A SOURCES
           for name in "${expected[@]}"; do
             matches=()
@@ -1297,87 +1302,77 @@ jobs:
                 matches+=("$path")
               fi
             done < <(find artifacts -type f -name "$name" | sort)
+
             count=${#matches[@]}
             echo "$name: $count occurrence(s)"
-            if [ "$count" -eq 0 ]; then
-              echo "ERROR: required release artifact is missing: $name"
-              exit 1
-            fi
-            if [ "$count" -gt 1 ]; then
-              echo "ERROR: duplicate release artifact name '$name' found $count times:"
+            if [ "$count" -ne 1 ]; then
+              echo "ERROR: expected exactly one copy of $name; found $count"
               printf '  %s\n' "${matches[@]}"
               exit 1
             fi
             SOURCES["$name"]="${matches[0]}"
           done
 
-          # All six checks passed: only now copy the files.
           for name in "${expected[@]}"; do
             cp -- "${SOURCES[$name]}" "release-assets/$name"
           done
 
           if [ -f CHANGELOG.md ]; then
             cp CHANGELOG.md release-assets/CHANGELOG.md
-          fi
-
-          echo "=== Assets to upload ==="
-          ls -lh release-assets/
-
-          missing=0
-          for f in "${expected[@]}"; do
-            if [ ! -s "release-assets/$f" ]; then
-              echo "ERROR: expected release asset missing or empty: $f"
-              missing=1
-            fi
-          done
-          if [ "$missing" -ne 0 ]; then
+          else
+            echo "ERROR: CHANGELOG.md is missing from the tagged commit."
             exit 1
           fi
-          echo "All expected release assets present."
+
+          echo "=== Assets to publish ==="
+          ls -lh release-assets/
+
+          for name in "${expected[@]}" CHANGELOG.md; do
+            if [ ! -s "release-assets/$name" ]; then
+              echo "ERROR: release asset is missing or empty: $name"
+              exit 1
+            fi
+          done
 
       - name: Extract release notes from CHANGELOG.md
         run: |
           V="${GITHUB_REF_NAME#v}"
-          if [ -f CHANGELOG.md ]; then
-            awk -v version="$V" '
-              BEGIN { found = 0; heading = "## [" version "]" }
-              {
-                if (!found) {
-                  if (substr($0, 1, length(heading)) == heading) {
-                    rest = substr($0, length(heading) + 1)
-                    if (rest == "" || rest ~ /^[[:space:]]/ || substr(rest, 1, 1) == "(") {
-                      found = 1
-                      print
-                    }
+          awk -v version="$V" '
+            BEGIN { found = 0; heading = "## [" version "]" }
+            {
+              if (!found) {
+                if (substr($0, 1, length(heading)) == heading) {
+                  rest = substr($0, length(heading) + 1)
+                  if (rest == "" || rest ~ /^[[:space:]]/ || substr(rest, 1, 1) == "(") {
+                    found = 1
+                    print
                   }
-                  next
                 }
-                if ($0 ~ /^## \[/) { exit }
-                print
+                next
               }
-            ' CHANGELOG.md > release-notes.md
-            if [ ! -s release-notes.md ]; then
-              { echo "## What's Changed in $GITHUB_REF_NAME"
-                git log --pretty=format:"* %s (%h)" -20
-              } > release-notes.md
-            fi
-          else
-            { echo "## What's Changed in $GITHUB_REF_NAME"
+              if ($0 ~ /^## \[/) { exit }
+              print
+            }
+          ' CHANGELOG.md > release-notes.md
+
+          if [ ! -s release-notes.md ]; then
+            {
+              echo "## What's Changed in $GITHUB_REF_NAME"
               git log --pretty=format:"* %s (%h)" -20
             } > release-notes.md
           fi
+
           if [ ! -s release-notes.md ]; then
             echo "ERROR: release notes generation produced an empty file"
             exit 1
           fi
           cat release-notes.md
 
-      - name: Create release with gh CLI
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          # Validate the release tag before using it in shell/CLI arguments.
           if [ -z "${RELEASE_TAG:-}" ]; then
             echo "ERROR: RELEASE_TAG is empty" >&2
             exit 1
@@ -1390,19 +1385,64 @@ jobs:
               ;;
           esac
           if ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
-            echo "ERROR: RELEASE_TAG is not a valid Git tag ref: $RELEASE_TAG" >&2
+            echo "ERROR: invalid Git tag: $RELEASE_TAG" >&2
             exit 1
           fi
 
-          # Never delete an existing release automatically: a rerun must not
-          # destroy downloaded assets, notes or metadata. Fail loudly instead
-          # and let a maintainer decide explicitly.
+          TITLE="PEJVAK RVB $RELEASE_TAG"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "ERROR: GitHub release $RELEASE_TAG already exists; refusing to overwrite it automatically." >&2
-            exit 1
+            echo "Release exists; updating its title, notes and matching assets."
+            gh release edit "$RELEASE_TAG" \
+              --title "$TITLE" \
+              --notes-file release-notes.md
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            echo "Release does not exist; creating it."
+            gh release create "$RELEASE_TAG" \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              release-assets/*
           fi
 
-          gh release create "$RELEASE_TAG" \
-            --title "PEJVAK RVB $RELEASE_TAG" \
-            --notes-file release-notes.md \
-            release-assets/*
+  # ==========================================================================
+  # Add macOS assets to the same Release if the macOS build succeeds.
+  # This job does not block the Windows/Linux release.
+  # ==========================================================================
+  upload-macos:
+    name: Add macOS assets to GitHub Release
+    needs: [release, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.build-macos.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v5
+        with:
+          name: macos-bundle
+          path: artifacts/macos
+
+      - name: Verify and upload macOS assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          expected=(
+            "PEJVAK-RVB-macos-universal.pkg"
+            "PEJVAK-RVB-macos-universal-portable.zip"
+          )
+
+          for name in "${expected[@]}"; do
+            file="artifacts/macos/$name"
+            if [ ! -s "$file" ]; then
+              echo "ERROR: expected macOS asset is missing or empty: $file"
+              exit 1
+            fi
+          done
+
+          gh release upload "$RELEASE_TAG" \
+            "artifacts/macos/PEJVAK-RVB-macos-universal.pkg" \
+            "artifacts/macos/PEJVAK-RVB-macos-universal-portable.zip" \
+            --clobber
+
+          echo "macOS assets uploaded to $RELEASE_TAG."
