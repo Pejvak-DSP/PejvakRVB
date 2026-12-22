@@ -191,8 +191,8 @@ pub fn apply_undo_snapshot(
     s: &ParamSetter,
     snap: &UndoSnapshot,
 ) -> String {
-    for i in 0..49 {
-        set_one(p, s, i, snap.cloudseed[i]);
+    for (i, value) in snap.cloudseed.iter().enumerate() {
+        set_one(p, s, i, *value);
     }
 
     let mut tex_opts: [Option<f32>; 32] = [None; 32];
