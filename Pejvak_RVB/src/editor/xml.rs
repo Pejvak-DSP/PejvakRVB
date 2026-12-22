@@ -1,10 +1,11 @@
 //! XML parsing, saving, and state snapshotting for presets.
 
 use super::EditorPage;
+use super::ParamSetter;
 use crate::PejvakRvbParams;
-use nice_plug::prelude::{BoolParam, FloatParam, ParamSetter};
+use nice_plug::prelude::{BoolParam, FloatParam};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub const UNDO_DEPTH: usize = 50;
 pub const UNDO_SUPPRESS_S: f64 = 0.25;
@@ -339,21 +340,46 @@ pub struct PresetDialogState {
     pub load_path: Option<PathBuf>,
 }
 
-static PRESET_DIALOG: OnceLock<Mutex<PresetDialogState>> = OnceLock::new();
-
-pub fn pd_lock() -> std::sync::MutexGuard<'static, PresetDialogState> {
-    PRESET_DIALOG
-        .get_or_init(|| Mutex::new(PresetDialogState::default()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+impl PresetDialogState {
+    /// Atomically reserves the dialog slot. Returns `false` if one is already
+    /// open for this instance.
+    pub fn try_begin(&mut self) -> bool {
+        if self.open {
+            return false;
+        }
+        self.open = true;
+        true
+    }
 }
 
-pub fn spawn_save_dialog() {
-    if pd_lock().open {
-        return;
+/// Resets the `open` flag when dropped. Declared first in the dialog thread so
+/// it drops last: `open` is cleared after the chosen path is stored, and it is
+/// also cleared when the dialog thread panics.
+struct OpenGuard(Arc<Mutex<PresetDialogState>>);
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.open = false;
     }
-    pd_lock().open = true;
-    std::thread::spawn(|| {
+}
+
+fn begin_dialog(state: &Arc<Mutex<PresetDialogState>>) -> Option<OpenGuard> {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.try_begin() {
+        Some(OpenGuard(Arc::clone(state)))
+    } else {
+        None
+    }
+}
+
+pub fn spawn_save_dialog(state: &Arc<Mutex<PresetDialogState>>) {
+    let Some(guard) = begin_dialog(state) else {
+        return;
+    };
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let _guard = guard;
         let dir = user_presets_dir();
         let mut dlg = rfd::FileDialog::new()
             .set_title("Save PEJVAK Preset")
@@ -362,18 +388,19 @@ pub fn spawn_save_dialog() {
         if let Some(dir) = dir {
             dlg = dlg.set_directory(&dir);
         }
-        let mut st = pd_lock();
-        st.save_path = dlg.save_file();
-        st.open = false;
+        let path = dlg.save_file();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.save_path = path;
     });
 }
 
-pub fn spawn_load_dialog() {
-    if pd_lock().open {
+pub fn spawn_load_dialog(state: &Arc<Mutex<PresetDialogState>>) {
+    let Some(guard) = begin_dialog(state) else {
         return;
-    }
-    pd_lock().open = true;
-    std::thread::spawn(|| {
+    };
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let _guard = guard;
         let dir = user_presets_dir();
         let mut dlg = rfd::FileDialog::new()
             .set_title("Load PEJVAK Preset")
@@ -381,9 +408,9 @@ pub fn spawn_load_dialog() {
         if let Some(dir) = dir {
             dlg = dlg.set_directory(&dir);
         }
-        let mut st = pd_lock();
-        st.load_path = dlg.pick_file();
-        st.open = false;
+        let path = dlg.pick_file();
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.load_path = path;
     });
 }
 
@@ -800,8 +827,64 @@ pub fn for_each_param(content: &str, mut f: impl FnMut(&str, f32)) {
     }
 }
 
+/// Maximum size of a preset XML file accepted from disk. Presets written by
+/// this plugin are only a few kilobytes; anything larger is treated as
+/// corrupt or hostile and rejected before it is decoded on the GUI thread.
+pub const MAX_PRESET_BYTES: u64 = 1024 * 1024;
+
+/// Writes `content` to `path` atomically: the file is written to a sibling
+/// temporary file and then renamed over the target, so a crash or a full disk
+/// cannot leave a truncated preset behind.
+pub fn save_preset_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("preset.xml");
+    let unique = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Reads a preset file, refusing anything larger than [`MAX_PRESET_BYTES`].
+fn read_preset_content(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > MAX_PRESET_BYTES {
+        return None;
+    }
+    let mut limited = file.take(MAX_PRESET_BYTES + 1);
+    let mut content = String::new();
+    limited.read_to_string(&mut content).ok()?;
+    if content.len() as u64 > MAX_PRESET_BYTES {
+        return None;
+    }
+    Some(content)
+}
+
 pub fn xml_to_params(path: &Path) -> Option<ParsedPreset> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_preset_content(path)?;
+    parse_preset_str(&content)
+}
+
+pub fn parse_preset_str(content: &str) -> Option<ParsedPreset> {
     let mut data = ParsedPreset {
         cloudseed: [None; 49],
         texture: [None; 32],
@@ -822,7 +905,7 @@ pub fn xml_to_params(path: &Path) -> Option<ParsedPreset> {
     });
     let (main_section, texture_section) = match (texture_start, texture_end) {
         (Some(s), Some(e)) => (&content[..s], &content[s..e]),
-        _ => (content.as_str(), ""),
+        _ => (content, ""),
     };
     let ffdn_section = match main_section.find("<FFDN>") {
         Some(s) => match main_section[s..].find("</FFDN>") {
@@ -854,14 +937,17 @@ pub fn xml_to_params(path: &Path) -> Option<ParsedPreset> {
     }
 
     let mut clean_main = main_section.to_string();
-    if let (Some(s), Some(e)) = (clean_main.find("<FFDN>"), clean_main.find("</FFDN>")) {
-        clean_main.replace_range(s..e + 7, "");
+    while let Some(s) = clean_main.find("<FFDN>") {
+        let Some(rel) = clean_main[s..].find("</FFDN>") else {
+            break;
+        };
+        clean_main.replace_range(s..s + rel + "</FFDN>".len(), "");
     }
-    if let (Some(s), Some(e)) = (
-        clean_main.find("<Illusion>"),
-        clean_main.find("</Illusion>"),
-    ) {
-        clean_main.replace_range(s..e + 11, "");
+    while let Some(s) = clean_main.find("<Illusion>") {
+        let Some(rel) = clean_main[s..].find("</Illusion>") else {
+            break;
+        };
+        clean_main.replace_range(s..s + rel + "</Illusion>".len(), "");
     }
     for_each_param(&clean_main, |id, v| {
         if id == "EqEnabled" {
@@ -1552,6 +1638,37 @@ mod tests {
     }
 
     #[test]
+    fn close_before_open_does_not_panic() {
+        assert!(parse_preset_str("</FFDN>x<FFDN>").is_none());
+    }
+
+    #[test]
+    fn illusion_close_before_open_does_not_panic() {
+        assert!(parse_preset_str("</Illusion>x<Illusion>").is_none());
+    }
+
+    #[test]
+    fn unclosed_section_does_not_panic() {
+        assert!(parse_preset_str("<FFDN>x").is_none());
+    }
+
+    #[test]
+    fn valid_ffdn_section_still_parses() {
+        let parsed = parse_preset_str(r#"<FFDN><PARAM id="FfdnSize" value="0.5"/></FFDN>"#);
+        let parsed = parsed.expect("valid FFDN preset should parse");
+        let idx = FFDN_PARAM_NAMES
+            .iter()
+            .position(|&n| n == "FfdnSize")
+            .expect("FfdnSize should be a known FFDN param");
+        let value = parsed.ffdn[idx].expect("FfdnSize should be parsed");
+        assert!(parsed.ffdn.iter().any(|x| x.is_some()));
+        assert!(
+            (value - 0.5).abs() < 1e-6,
+            "unexpected FfdnSize value: {value}"
+        );
+    }
+
+    #[test]
     fn test_denormalize_step_snap() {
         let p = denormalize(5, 6.0);
         let expected = 5.0 / 49.0;
@@ -1560,5 +1677,128 @@ mod tests {
             "Failed to snap to step grid: {}",
             p
         );
+    }
+
+    #[test]
+    fn dialog_try_begin_is_atomic() {
+        let mut st = PresetDialogState::default();
+        assert!(st.try_begin(), "first reservation must succeed");
+        assert!(!st.try_begin(), "second reservation must be rejected");
+        st.open = false;
+        assert!(st.try_begin(), "slot must be reusable after release");
+    }
+
+    #[test]
+    fn dialog_open_guard_clears_on_drop() {
+        let state = Arc::new(Mutex::new(PresetDialogState::default()));
+        let guard = begin_dialog(&state).expect("first dialog may open");
+        assert!(state.lock().unwrap().open);
+        assert!(
+            begin_dialog(&state).is_none(),
+            "second dialog must be rejected while the first is open"
+        );
+        drop(guard);
+        assert!(!state.lock().unwrap().open, "open must clear on drop");
+        assert!(
+            begin_dialog(&state).is_some(),
+            "slot must be reusable after the guard drops"
+        );
+    }
+
+    #[test]
+    fn dialog_open_guard_clears_on_panic() {
+        let state = Arc::new(Mutex::new(PresetDialogState::default()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let state = Arc::clone(&state);
+            move || {
+                let _guard = begin_dialog(&state).expect("first dialog may open");
+                panic!("simulated rfd failure");
+            }
+        }));
+        assert!(result.is_err(), "the simulated panic must propagate");
+        assert!(
+            !state.lock().unwrap().open,
+            "open must clear even when the dialog thread panics"
+        );
+    }
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pejvak_rvb_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn save_preset_atomic_writes_and_overwrites() {
+        let dir = unique_temp_dir("save");
+        let path = dir.join("MyPreset.xml");
+
+        save_preset_atomic(&path, "<CloudReverb>first</CloudReverb>").expect("first save");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read first"),
+            "<CloudReverb>first</CloudReverb>"
+        );
+
+        save_preset_atomic(&path, "<CloudReverb>second</CloudReverb>").expect("overwrite");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read second"),
+            "<CloudReverb>second</CloudReverb>"
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list temp dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_preset_atomic_reports_write_error() {
+        let dir = unique_temp_dir("missing");
+        let path = dir.join("does_not_exist").join("preset.xml");
+        assert!(save_preset_atomic(&path, "<CloudReverb/>").is_err());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_reader_rejects_oversized_files() {
+        let dir = unique_temp_dir("oversize");
+        let path = dir.join("huge.xml");
+        let content = vec![b'x'; MAX_PRESET_BYTES as usize + 1];
+        std::fs::write(&path, &content).expect("write oversized file");
+        assert!(read_preset_content(&path).is_none());
+        assert!(xml_to_params(&path).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_to_params_reads_valid_file() {
+        let dir = unique_temp_dir("valid");
+        let path = dir.join("valid.xml");
+        let content = r#"<CloudReverb><PARAM id="InputMix" value="0.5"/></CloudReverb>"#;
+        save_preset_atomic(&path, content).expect("save valid preset");
+        let parsed = xml_to_params(&path).expect("valid preset must parse");
+        let input_mix = parsed.cloudseed[0].expect("InputMix should be parsed");
+        assert!(
+            (input_mix - 0.5).abs() < 1e-6,
+            "unexpected InputMix value: {input_mix}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

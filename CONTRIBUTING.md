@@ -63,7 +63,7 @@ When suggesting a feature, explain *why* it would be useful, especially from a D
   ```bash
   sudo apt-get install -y libx11-dev libxcursor-dev libxcb-dri2-0-dev \
     libxcb-icccm4-dev libx11-xcb-dev mesa-common-dev \
-    libgl1-mesa-dev libglu1-mesa-dev
+    libgl1-mesa-dev libglu1-mesa-dev libasound2-dev
   ```
 
 ### Building
@@ -74,13 +74,15 @@ Build the plugin bundle locally:
 cargo nice-plug bundle Pejvak_RVB --release
 ```
 
+The workspace root `Cargo.toml` contains a `[patch.crates-io]` entry that points `baseview` at `vendor/baseview`. That copy carries a Win32 `WM_PAINT` fix (it validates the update region on every paint, preventing an empty-paint loop that freezes the host's UI thread — baseview #381). It is required on Windows: do not delete `vendor/baseview` or the `[patch.crates-io]` section, and when bumping `nice-plug` / `nice-plug-egui` re-check that the vendored crate still matches the `baseview` version in `Cargo.lock`.
+
 ### Running the Tests
 
 ```bash
-# 42 DSP tests
+# 48 DSP tests (41 unit + 7 block-size integration)
 cargo test -p fdn_reverb_core
 
-# 12 plugin tests (XML parser, parameter handling, updater, string parsing)
+# 38 plugin tests (XML parser/preset I/O, parameter handling, resize/timeout, updater, string parsing)
 cargo test -p Pejvak_RVB
 ```
 
@@ -91,6 +93,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 `--all-targets` is essential: without it, test code is not linted, and violations there go unnoticed until CI catches them. `--workspace` ensures both `fdn_reverb_core` and `Pejvak_RVB` are checked.
+
+GitHub Actions runs the DSP tests, plugin tests, and clippy on Ubuntu, and the plugin tests on Windows. All platform builds depend on both test jobs, and Cargo commands run with `--locked`.
 
 ---
 
@@ -194,11 +198,16 @@ The function calls `apply_texture_params` with the snapshot's complete arrays wr
 
 ## Platform & UI Rules (Window Resizing & Keyboard)
 
-### Window Resizing (v1.2.0)
+### Window Resizing (v1.2.1)
 
-- **Global Persistence:** Window size is saved globally in `window_size.cfg` (in the `user_presets_dir()`) and is read during `PejvakRvbParams::default()`.
-- **Native Aspect Ratio:** `ResizableWindow` is removed. The UI enforces a 1100:570 aspect ratio via `ui.ctx().send_viewport_cmd(InnerSize)`.
-- **`any_released()` Condition:** Only send the resize command when `ui.input(|i| i.pointer.any_released())` is true. Sending it continuously causes menus to close unexpectedly when the mouse hovers over them.
+- **Size-menu only:** The Size menu is the only supported resize path. `PejvakEditor::resize_hint()` reports `can_resize = false` while idle and pins `min == max` to `fixed_size`, so hosts draw no grab handles on Windows and clamp any edge/corner drag back to the last menu choice.
+- **`resize_active` window:** Right after a Size-menu click, `resize_active` is set for 2 s and `resize_hint()` reports `can_resize = true`. FL Studio refuses `resizeView()` when that flag is false, so it must be true for a moment. A worker thread clears it, and clears `pending_size` only if it still matches that selection.
+- **`fixed_size` never follows `editor_size`:** `editor_size` tracks the real window size (updated on every host resize); `fixed_size` changes only from the Size menu. Making the constraint follow the live size made hosts chase a moving target and hang.
+- **Physical pixels only:** `editor_size`, `fixed_size`, `pending_size`, and `window_size.cfg` are physical pixels. Use `scaled_window_size(pct, pixels_per_point)` for menu percentages and `default_window_size()` for a first run (DPI-aware). `sanitize_size()` clamps to 550–7680 × 285–4320. Never store egui's logical `viewport_rect()` as the window size.
+- **Restored size after drag-and-drop:** `PejvakEguiApp::build()` compares the current baseview size against `editor_size` with `needs_size_sync()` and resizes through `frame.baseview_window().resize()` (the `WindowContext` path, which bypasses `SizingStrategy::adjust_size`). Do not resize in `Editor::spawn()`: on CLAP with `wait_for_parent` no HWND exists yet, and `WindowSharedState::init` overwrites it once the host attaches the parent.
+- **Baseview stays resizable:** `settings.resize_hint.can_resize` is always `true` for the *baseview* window so `EditorHandle::set_size()` (VST3 `onSize`, CLAP `gui.set_size`) is not swallowed by `SizingStrategy::adjust_size`. The no-handles policy lives in the host-facing `resize_hint()`, not in `settings`.
+- **No cross-thread parent `SetWindowPos`:** There is deliberately no worker-thread resize of the host's plugin window. `SetWindowPos` across threads blocked the host's message loop (the resize lag). Host requests run on the GUI thread via `host_callbacks`.
+- **No forced aspect ratio:** `preserve_aspect_ratio` is `false` and no `any_released()` `InnerSize` hack is used; the menu is the only resize path, so the layout cannot be distorted.
 - **`NativeSize`:** Use struct literal `NativeSize { width, height }`. `NativeSize::Logical` does not exist in nice-plug 0.4.2.
 
 ### Keyboard Forwarding to DAW (v1.2.0)
@@ -252,6 +261,10 @@ The XML parser never allocates based on file contents. Do not use `serde` or any
 
 All text input goes through `parse_parameter` or one of the `*_parser()` functions. Never pass raw user text to a shell or an eval-like construct.
 
+### Release Workflow Shell Safety
+
+Never interpolate `${{ github.ref_name }}` or another untrusted GitHub expression directly into a workflow `run:` shell script. Pass tag values through a step `env:` variable (such as `RELEASE_TAG`), quote every expansion (`"$RELEASE_TAG"`), and validate the value before use (non-empty, expected prefix, and `git check-ref-format "refs/tags/$RELEASE_TAG"`). Use plain ASCII text in failure messages and fail closed before invoking `gh` or any other command.
+
 ---
 
 ## Code Style
@@ -280,16 +293,19 @@ All text input goes through `parse_parameter` or one of the `*_parser()` functio
 
 ## Testing Checklist for PRs
 
-- [ ] `cargo test -p fdn_reverb_core` passes (all 42 tests).
-- [ ] `cargo test -p Pejvak_RVB` passes (all 12 tests).
+- [ ] `cargo test -p fdn_reverb_core` passes (all 48 tests).
+- [ ] `cargo test -p Pejvak_RVB` passes (all 38 tests).
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` produces no warnings.
+- [ ] If you touched `.github/workflows/release.yml`: YAML parses, changed shell/PowerShell snippets are syntax-checked, and tag/ref values are passed through env variables with validation instead of direct `${{ github.ref_name }}` shell interpolation.
 - [ ] If you touched any DSP code: an `*_is_bit_identical` test proves that the neutral/default value is unchanged.
 - [ ] If you touched the FFDN: `drive_one_keeps_network_stable` and `dynamics_keep_network_stable` still pass.
-- [ ] If you touched `ParsedPreset` or `xml_to_params`: all 5 XML partial-load shapes work correctly.
+- [ ] If you touched the CloudSeed delay lines: `fdn_reverb_core/tests/block_size_stability.rs` still passes (output must not depend on the host block size).
+- [ ] If you touched `ParsedPreset` or `xml_to_params`: all 5 XML partial-load shapes work correctly, and malformed sections (`</FFDN>` before `<FFDN>`, unclosed tags) do not panic.
+- [ ] If you added instance state: it lives on `PejvakRvbParams`, never in a `static`/`OnceLock` (multiple plugin instances share one process).
 - [ ] If you added a new output-stage gain: it has a `smoothed_*` field and uses the NaN-snap mechanism.
 - [ ] If you added a network request: it goes through `http_agent()` with `https_only(true)`.
 - [ ] Manual fader drag test: dragging the affected fader produces no zipper noise.
-- [ ] Window resize test: resizing the window on all corners scales the UI uniformly without letterboxing.
+- [ ] Window size test: changing size from the Size menu updates both the frame and the UI, drag-and-drop reopen restores the saved size, and edge/corner drags snap back to it.
 - [ ] Keyboard forwarding test: pressing Space (Play/Stop) in the DAW does not cause a flickering loop in Reaper. All Numpad operators work in Cakewalk/Sonar.
 - [ ] TX kill switch test: it toggles successfully even when all texture layers are already disabled.
 - [ ] Menu test: "Show pop-ups" closes the menu immediately upon clicking.
@@ -299,8 +315,9 @@ All text input goes through `parse_parameter` or one of the `*_parser()` functio
 ## Known Issues
 
 - **Studio One Window Size:** Studio One may still open the window slightly small. This requires a DAW-level workaround.
+- **Vendored `baseview`:** `vendor/baseview` is a patched copy of the crate (Win32 `WM_PAINT` fix). Keep it in sync when upgrading `nice-plug` / `nice-plug-egui`.
 - **Logo Quality:** `manual/logo.png` is low-resolution. Replacing it with a 1024×1024 transparent PNG fixes the pixelation with zero code changes.
-- **Code Signing:** The Windows `.exe` and macOS `.pkg` are not Authenticode- or Developer-ID-signed. SmartScreen and Gatekeeper will warn users on first run.
+- **Code Signing:** The Windows `.exe` is not Authenticode-signed. macOS plugin bundles are ad-hoc signed for free distribution only; the `.pkg` is not Developer ID signed and is not notarized by Apple. SmartScreen and Gatekeeper may warn users on first run.
 
 ---
 

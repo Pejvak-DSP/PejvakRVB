@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Released]
 
+## [1.2.1] - 2026-12-22
+
+### Added
+
+- **Vendored `baseview` patch** — the repository now ships `vendor/baseview`, wired in with `[patch.crates-io]`. It carries a fix for [baseview #381](https://github.com/rust-windowing/baseview/issues/381): the Win32 `WM_PAINT` handler validates the whole update region, so a plugin that is asked to repaint with an empty region no longer spins in an empty-paint loop and blocks the host's UI thread. This was the cause of the FL Studio resize lag and the temporary freeze while dragging the Size menu.
+
+- **`diag-log` cargo feature** — opt-in diagnostic tracing (`RESIZE_*`, `EDITOR_*`, `PROC`, `PARAM_*`, `PANIC`) written to `%TEMP%\pejvak_rvb_diag.log`. It is off by default and release builds never enable it.
+
+- **Regression coverage** — `fdn_reverb_core/tests/block_size_stability.rs` (7 integration tests), plus new XML parser/preset-I/O tests, resize-timeout tests, and parameter-normalization tests.
+
+- **Windows CI testing** — the release workflow now runs `cargo test -p Pejvak_RVB --locked` on `windows-latest`; every platform build depends on both the Ubuntu and Windows test jobs.
+
+### Changed
+
+- **Window resizing is Size-menu only** — `resize_hint()` reports `can_resize = false` while idle and pins `min == max` to the last menu-selected size, so hosts draw no grab handles and clamp every edge/corner drag back to that size. A two-second `resize_active` window exposes `can_resize = true` after a menu click, because FL Studio refuses `resizeView()` when the flag is false.
+
+- **Physical-pixel size policy** — `editor_size` is stored in physical pixels everywhere. *Set as default size* now persists the real window size instead of egui's logical viewport rect (that mismatch made FL Studio open its frame at one size and draw the UI at another). Sizes read from `window_size.cfg` are clamped to 550–7680 × 285–4320, and a first run on a HiDPI display opens at `1100×570` multiplied by the system DPI.
+
+- **DPI-aware Size menu** — percentages are converted to physical pixels with `scaled_window_size(pct, pixels_per_point)`, so a given percentage has the same visual size on 100 % and 150 % displays.
+
+- **No forced aspect ratio** — `preserve_aspect_ratio` is off. Since the menu is the only resize path, the UI no longer needs the `any_released()` `InnerSize` clamp that could close open menus.
+
+- **Release workflow validation** — packaging steps now verify the actual macOS PKG expanded payload, Linux DEB/tar.gz contents and ELF dependencies, and Windows installer/portable ZIP contents. Release asset collection rejects missing or duplicate filenames, validates exact CHANGELOG version headings, and all Cargo commands run with `--locked`.
+
+### Fixed
+
+- **FL Studio resize lag / temporary freeze** — the empty-update-region paint loop described above. Resizing through the Size menu is now immediate.
+
+- **Wrong window size after drag-and-drop (FL Studio, CLAP)** — dropping a `.fst` restored `1210×627`, but the baseview child kept `1320×684`, so the UI was clipped on the right and bottom. The restored size is now applied in `PejvakEguiApp::build()` through `frame.baseview_window().resize()` — after the host has attached the parent HWND, so `WindowSharedState::init` can no longer overwrite it — with a one-shot `ui()` safety net for the remaining cases.
+
+- **Save/Load preset dialog shared between instances** — the dialog state was a process-global `OnceLock`, so one instance could receive the path chosen in another. It is now `PejvakRvbParams::preset_dialog` (per instance), and an `OpenGuard` clears the `open` flag on every exit path, including a panic inside the dialog thread.
+
+- **Preset parser panic on malformed sections** — a `</FFDN>` that appeared before `<FFDN>` (or `</Illusion>` before `<Illusion>`) produced a reversed `replace_range` range and panicked the UI thread. Sections are now removed safely, and unclosed sections are ignored.
+
+- **White-noise bursts in FL Studio with large buffers** — `process_block_inplace` zeroes the part of the host buffer beyond the internal 4096-sample `BUFFER_SIZE` instead of passing the host's stale scratch memory straight through.
+
+- **CloudSeed tail depended on the host block size** — the delay-line feedback now uses a ring buffer with a running write cursor, so the feedback period is a constant `buffer_size` regardless of how the host partitions the stream (upstream CloudSeed issue #12; the original C++ coupling was accidental). For a host that processes in 4096-sample blocks (the internal `BUFFER_SIZE`), the output is bit-identical to the original; other block sizes now have a constant 4096-sample feedback period independent of partitioning.
+
+- **Non-finite samples from the host** — NaN/Inf input samples are replaced with `0.0` before processing, so one bad sample cannot poison every delay line in the feedback network.
+
+- **Engine switch ignored while the transport was stopped** — the engine selection moved before the Smart Idle early return, so choosing FFDN during silence now takes effect immediately.
+
+- **Dead header buttons in some hosts (Cubase)** — the engine switch and the header toggle groups now also react to the pointer press origin, not only to `Response::clicked()`, which some embedded hosts never deliver for small custom widgets. Handling both paths would toggle twice, so only the press path is used.
+
+### Security
+
+- **Release workflow shell-injection hardening** — tag-based `gh release` commands now read a validated `RELEASE_TAG` environment variable instead of interpolating `${{ github.ref_name }}` into the shell. The tag must be non-empty, start with `v`, and pass `git check-ref-format "refs/tags/$RELEASE_TAG"`; the workflow still refuses to overwrite an existing release. Write permissions remain restricted to the `release` job.
+
+### Notes
+
+- **Test count** — 86 tests total: 41 `fdn_reverb_core` unit tests, 7 block-size integration tests, and 38 `Pejvak_RVB` tests.
+- **Vendored dependency** — keep `vendor/baseview` in sync with the `baseview` version resolved in `Cargo.lock`; the patch is required on Windows.
+- **Signing** — Windows installers remain Authenticode-unsigned, and macOS plugin bundles are ad-hoc signed for free distribution only, with no Developer ID signature and no Apple notarization.
+
 ## [1.2.0] - 2026-11-05
 
 ### Added
@@ -199,7 +253,8 @@ Initial public release.
 - Undo/Redo with engine and page restore.
 - TX kill switch, Smart Idle, Smart Sleep.
 
-[Unreleased]: https://github.com/Pejvak-DSP/PejvakRVB/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/Pejvak-DSP/PejvakRVB/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/Pejvak-DSP/PejvakRVB/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/Pejvak-DSP/PejvakRVB/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Pejvak-DSP/PejvakRVB/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/Pejvak-DSP/PejvakRVB/compare/v1.0.0...v1.0.1

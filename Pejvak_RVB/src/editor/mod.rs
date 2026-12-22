@@ -3,10 +3,13 @@
 pub mod header;
 pub mod overlay;
 pub mod pages;
+pub mod param_ext;
 pub mod presets_ui;
 pub mod theme;
 pub mod widgets;
 pub mod xml;
+
+pub use param_ext::ParamSetter;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -15,7 +18,7 @@ use std::sync::Mutex;
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::SpawnedEditor;
 use nice_plug::editor::dpi::NativeSize;
-use nice_plug::prelude::{Editor, ParentWindowHandle, ParamSetter};
+use nice_plug::prelude::{Editor, ParentWindowHandle};
 use nice_plug::editor::HostMethods;
 use nice_plug_egui::{
     create_egui_editor, EguiEditor, EguiNiceSettings, NiceEguiApp, RepaintNotifier,
@@ -29,11 +32,265 @@ pub use theme::Theme;
 pub use xml::*;
 
 // ============================================================================
+// Host resize plumbing
+// ============================================================================
+
+/// Owns the host's editor callbacks so the Size menu can ask the host to
+/// resize the plugin frame.
+///
+/// `nice_plug`'s `HostCallbacks` trait has no `Send` bound, but our params
+/// struct (and therefore everything reachable from it) has to be `Send + Sync`
+/// because the plugin is shared between the audio and GUI threads. Access to
+/// the boxed callbacks is always serialized through a mutex.
+///
+/// The concrete backends are thread-safe under that discipline:
+///   * `Vst3HostCallbacks::request_resize` only weak-upgrades `WrapperInner`
+///     and schedules a `Task::RequestResize` for the host GUI thread; it makes
+///     no COM call from the calling thread.
+///   * `ClapHostCallbacks::request_resize` calls `clap_host_gui.request_resize`
+///     directly and must run on the plugin GUI thread. `request_host_resize`
+///     therefore invokes it synchronously (never from the worker thread) when
+///     `plugin_api == 1`.
+pub struct HostCallbacksHandle(Box<dyn nice_plug::editor::HostCallbacks>);
+
+// SAFETY: see the type level comment above. The value is only reached through
+// the mutex that guards this handle, and the only call that may run off the
+// GUI thread (VST3) merely posts a task to the host's event loop.
+unsafe impl Send for HostCallbacksHandle {}
+unsafe impl Sync for HostCallbacksHandle {}
+
+impl HostCallbacksHandle {
+    /// Ask the host to resize the plugin frame. Returns `false` when no host
+    /// callbacks are available (e.g. the standalone wrapper).
+    pub fn request_resize(&mut self, width: u32, height: u32) -> bool {
+        use nice_plug::editor::dpi::{PhysicalSize, Size};
+
+        self.0
+            .request_resize(
+                Size::Physical(PhysicalSize { width, height }),
+                1.0,
+            )
+            .is_ok()
+    }
+}
+
+/// Queue a host resize request to `width`×`height` physical pixels.
+///
+/// IMPORTANT: this must never call the callbacks synchronously from
+/// `NiceEguiApp::ui()`. While our GUI thread is inside an egui frame, FL is
+/// free to resize the frame and baseview then re-enters the very same callbacks
+/// from its WM_SIZE handler on that thread. Calling from here therefore
+/// self-deadlocks on the callbacks mutex (the symptom was FL freezing right
+/// after `RESIZE_MENU` with no `RESIZE_HOST` line in the log).
+///
+/// A short-lived worker makes the call instead. nice-plug's VST3 wrapper
+/// forwards `request_resize` through the host's event loop to FL's main
+/// thread anyway, so no COM call happens on the worker.
+pub fn request_host_resize(p: &Arc<PejvakRvbParams>, width: u32, height: u32) -> bool {
+    let handle = {
+        // `try_lock`: never block the GUI thread on this mutex.
+        let Ok(slot) = p.host_callbacks.try_lock() else {
+            #[cfg(feature = "diag-log")]
+            crate::diag::log("RESIZE_QUEUE slot busy");
+            return false;
+        };
+        match slot.as_ref() {
+            Some(handle) => handle.clone(),
+            None => return false,
+        }
+    };
+
+    #[cfg(feature = "diag-log")]
+    crate::diag::log(&format!("RESIZE_QUEUE {width}x{height}"));
+
+    // CLAP's `gui.request_resize()` is a direct host callback that must run on
+    // the plugin's GUI thread. Calling it from a worker returns `true` in FL
+    // but the window never changes (confirmed in the diagnostics log). All our
+    // resize callers run on that GUI thread, so make this one synchronous.
+    // `HostCallbacksHandle` is try_lock'ed and baseview's re-entrant callbacks
+    // also use try_lock, so this cannot deadlock.
+    if p.plugin_api.load(Ordering::Relaxed) == 1 {
+        return match handle.try_lock() {
+            Ok(mut callbacks) => {
+                let ok = callbacks.request_resize(width, height);
+                #[cfg(feature = "diag-log")]
+                crate::diag::log(&format!("RESIZE_CLAP_DIRECT ok={ok}"));
+                ok
+            }
+            Err(_) => {
+                #[cfg(feature = "diag-log")]
+                crate::diag::log("RESIZE_CLAP_DIRECT busy, skipped");
+                false
+            }
+        };
+    }
+
+    if std::thread::Builder::new()
+        .name("pejvak-resize".to_string())
+        .spawn(move || {
+            // Let the current egui frame and any in-flight host resize finish.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+
+            let Ok(mut callbacks) = handle.try_lock() else {
+                #[cfg(feature = "diag-log")]
+                crate::diag::log("RESIZE_THREAD busy, skipped");
+                return;
+            };
+
+            #[cfg(feature = "diag-log")]
+            crate::diag::log("RESIZE_THREAD calling host");
+            let ok = callbacks.request_resize(width, height);
+            #[cfg(feature = "diag-log")]
+            crate::diag::log(&format!("RESIZE_THREAD done ok={ok}"));
+            #[cfg(not(feature = "diag-log"))]
+            let _ = ok;
+        })
+        .is_err()
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Resize our own window as a fallback for hosts without editor callbacks
+/// (standalone, some wrappers). `ViewportCommand::InnerSize` takes logical
+/// points, so divide by the current pixel density.
+pub fn request_local_resize(ctx: &egui::Context, width: u32, height: u32) {
+    let ppp = ctx.pixels_per_point().max(0.1);
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+        width as f32 / ppp,
+        height as f32 / ppp,
+    )));
+}
+
+/// Opens a new temporary resize window for `target` (physical pixels) and
+/// returns its generation token.
+///
+/// The Size menu cannot keep `can_resize = true` forever (hosts would draw
+/// grab handles again), so the window closes after a short timeout. The
+/// generation token lets a timeout thread check that no newer resize request
+/// has been issued in the meantime. All state transitions are serialized
+/// through `pending_size` so a stale timeout can never race with a new click.
+pub fn begin_resize_request(p: &PejvakRvbParams, target: (u32, u32)) -> u64 {
+    if let Ok(mut fixed) = p.fixed_size.lock() {
+        *fixed = Some(target);
+    }
+    let mut pending = p.pending_size.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = Some(target);
+    let generation = p.resize_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    p.resize_active.store(true, Ordering::Relaxed);
+    generation
+}
+
+/// Expires the temporary resize window opened by `begin_resize_request`.
+///
+/// Returns `false` and changes nothing if `generation` is stale (a newer
+/// request replaced it). Returns `true` when the window was still current and
+/// the resize state was cleared.
+pub fn expire_resize_request(p: &PejvakRvbParams, generation: u64, target: (u32, u32)) -> bool {
+    let mut pending = p.pending_size.lock().unwrap_or_else(|e| e.into_inner());
+    if p.resize_generation.load(Ordering::Relaxed) != generation {
+        return false;
+    }
+    p.resize_active.store(false, Ordering::Relaxed);
+    if *pending == Some(target) {
+        *pending = None;
+    }
+    true
+}
+
+/// The callbacks object handed to `baseview`. It forwards to the same shared
+/// handle the editor keeps, so the host still gets `destroyed()` notifications.
+struct SharedHostCallbacks(Arc<Mutex<HostCallbacksHandle>>);
+
+impl nice_plug::editor::HostCallbacks for SharedHostCallbacks {
+    fn request_resize(
+        &mut self,
+        new_size: nice_plug::editor::dpi::Size,
+        scale_factor: f64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // This is called again from baseview's WM_SIZE handler on the plugin's
+        // GUI thread while a resize task may still hold the lock. Never block
+        // here: reporting success simply skips a redundant host request.
+        match self.0.try_lock() {
+            Ok(mut callbacks) => callbacks.0.request_resize(new_size, scale_factor),
+            Err(_) => {
+                #[cfg(feature = "diag-log")]
+                crate::diag::log("HOST_CB busy, skipped");
+                Ok(())
+            }
+        }
+    }
+
+    fn destroyed(&mut self) {
+        if let Ok(mut callbacks) = self.0.try_lock() {
+            callbacks.0.destroyed();
+        }
+    }
+}
+
+// ============================================================================
 // Constants
 // ============================================================================
 
 pub const WINDOW_W: u32 = 1100;
 pub const WINDOW_H: u32 = 570;
+
+/// Normalise a physical window size. Zero or absurd values (corrupt persisted
+/// state, hand-edited config) fall back to sane bounds; legitimate sizes are
+/// preserved verbatim so a user's 4K/HiDPI size is never silently reset.
+pub fn sanitize_size((w, h): (u32, u32)) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (WINDOW_W, WINDOW_H);
+    }
+    (w.clamp(550, 7680), h.clamp(285, 4320))
+}
+
+/// Decide whether the baseview window must be resized to match the restored
+/// editor size. Zero-sized windows (minimized, or not laid out yet) are left
+/// alone, and an exact match needs no work.
+pub fn needs_size_sync(window: (u32, u32), target: (u32, u32)) -> bool {
+    if window.0 == 0 || window.1 == 0 {
+        return false;
+    }
+    if target.0 == 0 || target.1 == 0 {
+        return false;
+    }
+    window != target
+}
+
+/// Physical target size for a Size-menu percentage at the display scale.
+/// The design constants are physical at 100 % on a 1x display; the same visual
+/// size needs `pixels_per_point` more physical pixels on HiDPI.
+pub fn scaled_window_size(pct: u32, pixels_per_point: f32) -> (u32, u32) {
+    let ppp = pixels_per_point.max(0.1) as f64;
+    let w = (WINDOW_W as f64 * pct as f64 / 100.0 * ppp).round() as u32;
+    let h = (WINDOW_H as f64 * pct as f64 / 100.0 * ppp).round() as u32;
+    sanitize_size((w, h))
+}
+
+/// Initial window size in physical pixels for the current display.
+///
+/// `WINDOW_W`x`WINDOW_H` are physical at 1x, and baseview uses a `Physical`
+/// size verbatim on Windows/Linux. A HiDPI first run therefore has to
+/// pre-multiply the design size, otherwise the window opens at half its visual
+/// size until the user picks 100 % in the Size menu. Persisted sizes are
+/// already physical and bypass this.
+pub fn default_window_size() -> (u32, u32) {
+    #[cfg(target_os = "windows")]
+    let scale = unsafe {
+        use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+        (GetDpiForSystem() as f64 / 96.0).clamp(1.0, 4.0)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let scale = 1.0;
+
+    sanitize_size((
+        (WINDOW_W as f64 * scale).round() as u32,
+        (WINDOW_H as f64 * scale).round() as u32,
+    ))
+}
 
 pub const PAGE_GAP: f32 = 6.0;
 pub const OUTER_MARGIN_H: f32 = 16.0;
@@ -232,6 +489,8 @@ pub struct PejvakEguiApp {
     pub pending_page: Option<EditorPage>,
     pub page_fade: f32,
     pub initial_size_applied: bool,
+    /// Last restored size we already asked egui to sync to (safety net in `ui`).
+    pub size_sync_attempted: Option<(u32, u32)>,
     pub text_edit_active: bool,
     pub engine_fade: f32,
     pub current_engine_ffdn: bool,
@@ -262,19 +521,108 @@ impl Editor for PejvakEditor {
         context: GuiContext,
         host: Option<HostMethods>,
     ) -> Result<SpawnedEditor<Self::Handle>, Box<dyn std::error::Error>> {
+        // Keep a handle to the host callbacks so the Size menu can request a
+        // frame resize. The same boxed callbacks are forwarded to baseview
+        // through `SharedHostCallbacks`, so nothing is duplicated.
+        let host = host.map(|host| {
+            let HostMethods {
+                callbacks,
+                main_thread_caller,
+            } = host;
+            let handle = Arc::new(Mutex::new(HostCallbacksHandle(callbacks)));
+
+            if let Ok(mut slot) = self.params.host_callbacks.lock() {
+                *slot = Some(handle.clone());
+            }
+
+            HostMethods {
+                callbacks: Box::new(SharedHostCallbacks(handle)),
+                main_thread_caller,
+            }
+        });
+
+        // The `EguiEditor` (and its `EguiEditorState`) is created when the
+        // plugin instance is constructed, before the host restores preset or
+        // project state (e.g. FL Studio's `.fst` drag-and-drop), so its initial
+        // size may still be the global default. The restored size is applied
+        // when baseview actually creates the window, in `PejvakEguiApp::build`:
+        // at spawn time a CLAP instance has no HWND yet, and any resize done
+        // here would be overwritten by `WindowSharedState::init` once the host
+        // attaches the parent.
         self.inner
             .spawn(parent, wait_for_parent, fallback_scale_factor, context, host)
     }
 
+    fn resize_hint(&self) -> nice_plug::editor::ResizeHint {
+        use nice_plug::editor::dpi::PhysicalSize;
+        use nice_plug::editor::SizeConstraints;
+
+        // `can_resize` is only true for a short window after a Size-menu click
+        // (FL refuses `resizeView` when it is false, so we cannot keep it false
+        // forever). While idle it is false, so the host draws no grab handles
+        // on any edge or corner.
+        //
+        // min == max == `fixed_size` makes every host clamp edge/corner drags
+        // back to the size chosen in the menu. Crucially, `fixed_size` only
+        // changes when the menu is used; it does NOT follow `editor_size`.
+        // The earlier version followed the live window size, so every host
+        // resize moved the constraint and the host chased a moving target
+        // forever (the hang in Cubase/Studio One/FL).
+        let mut hint = self.inner.resize_hint();
+        // Windows: hide every grab handle except during a Size-menu resize
+        // (the menu is served by the Win32 parent/child resize fallback).
+        // Other platforms: standard resizable behaviour.
+        let resize_active =
+            !cfg!(target_os = "windows") || self.params.resize_active.load(Ordering::Relaxed);
+        hint.can_resize = resize_active;
+        hint.can_resize_horizontally = resize_active;
+        hint.can_resize_vertically = resize_active;
+
+        let target = self
+            .params
+            .fixed_size
+            .lock()
+            .ok()
+            .and_then(|s| *s)
+            .or_else(|| self.params.editor_size.lock().ok().map(|s| *s))
+            .unwrap_or((WINDOW_W, WINDOW_H));
+        let target = sanitize_size(target);
+
+        hint.size_constraints = SizeConstraints::Physical {
+            min_size: Some(PhysicalSize {
+                width: target.0,
+                height: target.1,
+            }),
+            max_size: Some(PhysicalSize {
+                width: target.0,
+                height: target.1,
+            }),
+        };
+
+        #[cfg(feature = "diag-log")]
+        {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let packed = ((target.0 as u64) << 32) | target.1 as u64;
+            if LAST.swap(packed, Ordering::Relaxed) != packed {
+                crate::diag::log(&format!(
+                    "RESIZE_HINT can_resize={} fixed={}x{}",
+                    hint.can_resize, target.0, target.1
+                ));
+            }
+        }
+        hint
+    }
+
     fn size(&self) -> NativeSize<u32> {
         // Read the persisted size so the DAW opens the window correctly
-        // before the first `ui()` frame is ever rendered.
-        let (w, h) = if let Ok(size) = self.params.editor_size.lock() {
+        // before the first `ui()` frame is ever rendered. This is kept up to
+        // date in physical pixels by `PejvakEguiApp::resized()`.
+        let (w, h) = sanitize_size(if let Ok(size) = self.params.editor_size.lock() {
             *size
         } else {
             (WINDOW_W, WINDOW_H)
-        };
-        
+        });
+
         NativeSize {
             width: w,
             height: h,
@@ -300,6 +648,7 @@ pub fn create_editor(params: Arc<PejvakRvbParams>) -> Option<PejvakEditor> {
         pending_page: None,
         page_fade: 1.0,
         initial_size_applied: false,
+        size_sync_attempted: None,
         text_edit_active: false,
         engine_fade: 1.0,
         current_engine_ffdn: initial_engine,
@@ -315,17 +664,46 @@ pub fn create_editor(params: Arc<PejvakRvbParams>) -> Option<PejvakEditor> {
     };
 
     let mut settings = EguiNiceSettings::default();
+    // Keep the baseview window itself resizable on every platform. When a
+    // host honours `request_resize()` it applies the new size through
+    // `EditorHandle::set_size()` (VST3 `onSize`, CLAP `gui.set_size`), which
+    // ends in `baseview::Window::resize()`; that call is a no-op unless the
+    // baseview window's sizing strategy is resizable. (`ViewportCommand::
+    // InnerSize` and the spawn-time sync in `build()` use the `WindowContext`
+    // path and work either way.) The host-facing grip policy lives in
+    // `PejvakEditor::resize_hint()`: it reports `can_resize = false` while
+    // idle, so no host draws edge/corner handles, and only the Size menu
+    // changes the window size.
     settings.resize_hint.can_resize = true;
     settings.resize_hint.can_resize_horizontally = true;
     settings.resize_hint.can_resize_vertically = true;
-    // Enforce aspect ratio so the UI scales proportionally in both axes.
-    settings.resize_hint.preserve_aspect_ratio = true;
-    settings.resize_hint.aspect_ratio_width = WINDOW_W;
-    settings.resize_hint.aspect_ratio_height = WINDOW_H;
+    settings.resize_hint.size_constraints = nice_plug::editor::SizeConstraints::default();
+    settings.resize_hint.preserve_aspect_ratio = false;
 
+
+    // Size for the editor window. Built in `create_editor` from the current
+    // (possibly host-restored) `editor_size`, so loading a preset/project
+    // reopens the UI at the saved size instead of the global default.
+    let editor_state = {
+        let size = sanitize_size(
+            params
+                .editor_size
+                .lock()
+                .map(|s| *s)
+                .unwrap_or((WINDOW_W, WINDOW_H)),
+        );
+        #[cfg(feature = "diag-log")]
+        crate::diag::log(&format!("EDITOR_CREATE_SIZE {}x{}", size.0, size.1));
+        nice_plug_egui::EguiEditorState::from_size(
+            nice_plug::editor::dpi::Size::Physical(nice_plug::editor::dpi::PhysicalSize::new(
+                size.0, size.1,
+            )),
+            1.0,
+        )
+    };
 
     let inner = create_egui_editor(
-        params.editor_state.clone(),
+        editor_state,
         RepaintNotifier::default(),
         settings,
         app,
@@ -342,9 +720,81 @@ impl NiceEguiApp for PejvakEguiApp {
         &mut self,
         egui_ctx: egui::Context,
         nice_gui_ctx: GuiContext,
-        _frame: &mut nice_plug_egui::Frame,
+        frame: &mut nice_plug_egui::Frame,
     ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
-        self.gui_context = Some(nice_gui_ctx);
+        self.gui_context = Some(nice_gui_ctx.clone());
+
+        // The host may have restored a per-project editor size. Make the
+        // clamped window size match what is actually open so the first resize
+        // check doesn't force the window to the global default.
+        let opened_size = self
+            .params
+            .editor_size
+            .lock()
+            .ok()
+            .map(|s| sanitize_size(*s));
+        if let Some((w, h)) = opened_size {
+            if let Ok(mut stored) = self.params.editor_size.lock() {
+                *stored = (w, h);
+            }
+            if let Ok(mut fixed) = self.params.fixed_size.lock() {
+                *fixed = Some((w, h));
+            }
+
+            // `build()` runs exactly when baseview has created the window and
+            // its HWND exists, but before the handler is installed and before
+            // the first frame. `EguiEditorState` was created with the size
+            // known at instance construction time (the global default before
+            // the host restored state), so the newly created window may carry
+            // that stale size while `Editor::size()` already reports the
+            // restored one. Snap the window now so the real client area equals
+            // what the host lays out for us (egui derives its `screen_rect`
+            // from `WindowContext::size()` every frame).
+            let cur = frame.baseview_window().size();
+            let current = (cur.physical.width, cur.physical.height);
+            #[cfg(feature = "diag-log")]
+            crate::diag::log(&format!(
+                "EDITOR_BUILD_SIZE current={}x{} target={}x{}",
+                current.0, current.1, w, h
+            ));
+            if needs_size_sync(current, (w, h)) {
+                let res = frame.baseview_window().resize(
+                    nice_plug_egui::baseview::dpi::Size::Physical(
+                        nice_plug_egui::baseview::dpi::PhysicalSize::new(w, h),
+                    ),
+                );
+                let after = frame.baseview_window().size();
+                #[cfg(feature = "diag-log")]
+                match &res {
+                    Ok(()) => crate::diag::log(&format!(
+                        "EDITOR_BUILD_RESIZE from={}x{} to={}x{} now={}x{}",
+                        current.0,
+                        current.1,
+                        w,
+                        h,
+                        after.physical.width,
+                        after.physical.height
+                    )),
+                    Err(e) => crate::diag::log(&format!(
+                        "EDITOR_BUILD_RESIZE from={}x{} to={}x{} failed: {e}",
+                        current.0, current.1, w, h
+                    )),
+                }
+                #[cfg(not(feature = "diag-log"))]
+                let _ = (res, after);
+            }
+        }
+
+        self.params.plugin_api.store(
+            match nice_gui_ctx.plugin_api() {
+                nice_plug::context::PluginApi::Clap => 1,
+                nice_plug::context::PluginApi::Vst3 => 2,
+                nice_plug::context::PluginApi::Standalone => 0,
+            },
+            Ordering::Relaxed,
+        );
+        #[cfg(feature = "diag-log")]
+        crate::diag::log(&format!("PLUGIN_API {}", self.params.plugin_api.load(Ordering::Relaxed)));
 
         egui_ctx.tessellation_options_mut(|opts| {
             opts.feathering = true;
@@ -367,12 +817,57 @@ impl NiceEguiApp for PejvakEguiApp {
         Ok(())
     }
 
+    fn resized(&mut self, new_size: nice_plug_egui::baseview::WindowSize) {
+        // Keep the persisted size in sync with the real window so the host
+        // always gets an accurate `getSize()` (and reopens at the right size).
+        let (w, h) = (new_size.physical.width, new_size.physical.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (w, h) = sanitize_size((w, h));
+        if let Ok(mut size) = self.params.editor_size.lock() {
+            if *size != (w, h) {
+                *size = (w, h);
+            }
+        }
+        // Once the requested size has landed, the temporary `can_resize`
+        // window closes again (no grips). Bumping the generation invalidates
+        // the timeout thread that was waiting for this request.
+        if let Ok(mut pending) = self.params.pending_size.lock() {
+            if *pending == Some((w, h)) {
+                *pending = None;
+                self.params
+                    .resize_active
+                    .store(false, Ordering::Relaxed);
+                self.params.resize_generation.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(feature = "diag-log")]
+        crate::diag::log(&format!(
+            "RESIZED {}x{} dpi={}",
+            w, h, new_size.scale_factor
+        ));
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut nice_plug_egui::Frame) {
+        #[cfg(feature = "diag-log")]
+        {
+            let (pressed, origin) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.press_origin()));
+            if pressed {
+                crate::diag::log(&format!("UI_PRESS {:?}", origin));
+            }
+            let (released, origin) =
+                ui.input(|i| (i.pointer.any_released(), i.pointer.press_origin()));
+            if released {
+                crate::diag::log(&format!("UI_RELEASE {:?}", origin));
+            }
+        }
+
         let gui_ctx = match self.gui_context.clone() {
             Some(c) => c,
             None => return,
         };
-        let setter = gui_ctx.param_setter();
+        let setter = ParamSetter::new(gui_ctx.param_setter());
 
         let want_update_check = ui.memory(|m| {
             m.data
@@ -414,9 +909,14 @@ impl NiceEguiApp for PejvakEguiApp {
             crate::manual::open_in_browser();
         }
 
+        // Poll at a modest, constant rate. Requiring a frame every 33 ms even
+        // while the transport is stopped needlessly re-renders the whole
+        // wgpu canvas; at larger UI scales that makes dragging the plugin
+        // window visibly laggy in FL Studio. Input events and the short fade
+        // animations request their own repaints, so interaction stays snappy.
         let plugin_active = self.params.plugin_active.load(std::sync::atomic::Ordering::Relaxed);
-        let poll_ms = if plugin_active { 100 } else { 33 };
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(poll_ms));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
 
         if let Ok(p) = self.params.current_preset.try_lock() {
             if *p != self.current_preset {
@@ -483,26 +983,47 @@ impl NiceEguiApp for PejvakEguiApp {
         }
 
         if !self.initial_size_applied {
-            // Read the persisted editor size and request it from the host.
-            let (w, h) = if let Ok(size) = self.params.editor_size.lock() {
-                *size
-            } else {
-                (WINDOW_W, WINDOW_H)
-            };
+            // The host already sized the window from `Editor::size()`, and
+            // baseview notifies it again after `show()` if the sizes differ.
+            // `PejvakEguiApp::build()` has already snapped the freshly created
+            // window to the restored size, so do NOT also poke
+            // `ViewportCommand::InnerSize` here: in embedded hosts it only
+            // resizes our child window, which leaves the host frame out of sync
+            // (and on FL Studio that mismatch ended in a hung GUI).
+            self.initial_size_applied = true;
+        }
 
-            let current_size = ui.max_rect().size();
-            // Keep requesting the size until the host actually applies it.
-            // Some DAWs ignore the resize command on the very first frame.
-            if (current_size.x - w as f32).abs() > 2.0 || (current_size.y - h as f32).abs() > 2.0 {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                    egui::Vec2::new(w as f32, h as f32),
-                ));
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
-                    egui::Vec2::new(550.0, 285.0),
-                ));
-                ui.ctx().request_repaint();
-            } else {
-                self.initial_size_applied = true;
+        // Safety net for hosts that restore the persisted `editor_size` after
+        // the baseview window already exists: if the live window still
+        // disagrees with the restored size, ask egui for a local resize once
+        // per target. `ViewportCommand::InnerSize` is applied by egui-baseview
+        // after the frame ends, so it cannot re-enter baseview's `WM_SIZE`
+        // while this app mutex is held (a direct `SetWindowPos` would).
+        {
+            let target = self
+                .params
+                .editor_size
+                .lock()
+                .ok()
+                .map(|s| sanitize_size(*s));
+            if let Some(target) = target {
+                let ppp = ui.ctx().pixels_per_point().max(0.1) as f64;
+                let rect = ui.max_rect().size();
+                let window_size = (
+                    (rect.x as f64 * ppp).round().max(0.0) as u32,
+                    (rect.y as f64 * ppp).round().max(0.0) as u32,
+                );
+                if needs_size_sync(window_size, target)
+                    && self.size_sync_attempted != Some(target)
+                {
+                    self.size_sync_attempted = Some(target);
+                    #[cfg(feature = "diag-log")]
+                    crate::diag::log(&format!(
+                        "EDITOR_SYNC_SIZE current={}x{} target={}x{}",
+                        window_size.0, window_size.1, target.0, target.1
+                    ));
+                    request_local_resize(ui.ctx(), target.0, target.1);
+                }
             }
         }
 
@@ -620,29 +1141,6 @@ impl NiceEguiApp for PejvakEguiApp {
         // Ensure the window fills the entire available space provided by the host,
         // so there are no mismatched borders or empty gaps on the edges.
         let screen = ui.max_rect();
-        const TARGET_RATIO: f32 = WINDOW_W as f32 / WINDOW_H as f32;
-        let current_ratio = screen.width() / screen.height();
-
-        // Native proportional resizing:
-        // Only enforce the aspect ratio when the user releases the mouse button
-        // (finishes dragging the resize handle).
-        if (current_ratio - TARGET_RATIO).abs() > 0.01 && ui.input(|i| i.pointer.any_released()) {
-            let target_h = screen.width() / TARGET_RATIO;
-            let target_w = screen.height() * TARGET_RATIO;
-
-            let (new_w, new_h) = if (screen.width() - target_w).abs() < (screen.height() - target_h).abs() {
-                (target_w, screen.height())
-            } else {
-                (screen.width(), target_h)
-            };
-
-            let final_w = new_w.max(550.0);
-            let final_h = new_h.max(285.0);
-
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                egui::Vec2::new(final_w, final_h),
-            ));
-        }
 
         let theme = {
             let t = ui.ctx().animate_bool_with_time(
@@ -831,22 +1329,35 @@ impl NiceEguiApp for PejvakEguiApp {
 
 impl PejvakEguiApp {
     fn poll_preset_dialog(&mut self, setter: &ParamSetter) {
-        let mut st = xml::pd_lock();
+        // Take the paths out and release the dialog lock before touching disk:
+        // parsing or writing a preset must not block the dialog gate.
+        let (save_path, load_path) = {
+            let mut st = self
+                .params
+                .preset_dialog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (st.save_path.take(), st.load_path.take())
+        };
         let mut touched_disk = false;
 
-        if let Some(path) = st.save_path.take() {
+        if let Some(path) = save_path {
             let xml_content = xml::params_to_xml(&self.params);
-            let preset_name = path.file_stem().and_then(|x| x.to_str()).map(String::from);
-            std::thread::spawn(move || {
-                let _ = std::fs::write(&path, xml_content);
-            });
-            if let Some(name) = preset_name {
-                self.current_preset = name;
+            // Small preset (a few KiB): write atomically on the GUI thread so
+            // failure is known immediately and the preset name only changes
+            // after the file is safely on disk.
+            if xml::save_preset_atomic(&path, &xml_content).is_ok() {
+                if let Some(name) = path.file_stem().and_then(|x| x.to_str()) {
+                    self.current_preset = name.to_string();
+                }
+            } else {
+                #[cfg(feature = "diag-log")]
+                crate::diag::log("PRESET_SAVE_FAILED");
             }
             touched_disk = true;
         }
 
-        if let Some(path) = st.load_path.take() {
+        if let Some(path) = load_path {
             if let Some(parsed) = xml::xml_to_params(&path) {
                 xml::apply_cloudseed_partial(&self.params, setter, &parsed.cloudseed);
                 xml::apply_texture_params(&self.params, setter, &parsed.texture, &parsed.enabled);
@@ -1145,4 +1656,106 @@ fn draw_editor(
                 ui.multiply_opacity(1.0);
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn sanitize_size_maps_zero_to_default() {
+        assert_eq!(sanitize_size((0, 0)), (WINDOW_W, WINDOW_H));
+        assert_eq!(sanitize_size((1100, 0)), (WINDOW_W, WINDOW_H));
+    }
+
+    #[test]
+    fn sanitize_size_preserves_legitimate_sizes() {
+        assert_eq!(sanitize_size((1100, 570)), (1100, 570));
+        assert_eq!(sanitize_size((2200, 1140)), (2200, 1140));
+        assert_eq!(sanitize_size((4400, 2280)), (4400, 2280));
+    }
+
+    #[test]
+    fn sanitize_size_clamps_absurd_values() {
+        assert_eq!(sanitize_size((u32::MAX, u32::MAX)), (7680, 4320));
+        assert_eq!(sanitize_size((1, 1)), (550, 285));
+    }
+
+    #[test]
+    fn needs_size_sync_detects_mismatch() {
+        assert!(needs_size_sync((1320, 684), (1210, 627)));
+        assert!(needs_size_sync((1210, 627), (1320, 684)));
+    }
+
+    #[test]
+    fn needs_size_sync_ignores_match() {
+        assert!(!needs_size_sync((1210, 627), (1210, 627)));
+        assert!(!needs_size_sync((WINDOW_W, WINDOW_H), (WINDOW_W, WINDOW_H)));
+    }
+
+    #[test]
+    fn needs_size_sync_ignores_zero_window() {
+        assert!(!needs_size_sync((0, 0), (1210, 627)));
+        assert!(!needs_size_sync((0, 627), (1210, 627)));
+        assert!(!needs_size_sync((1210, 0), (1210, 627)));
+    }
+
+    #[test]
+    fn needs_size_sync_ignores_zero_target() {
+        assert!(!needs_size_sync((1320, 684), (0, 0)));
+        assert!(!needs_size_sync((1320, 684), (0, 627)));
+        assert!(!needs_size_sync((1320, 684), (1210, 0)));
+    }
+
+    #[test]
+    fn scaled_window_size_is_physical() {
+        assert_eq!(scaled_window_size(100, 1.0), (1100, 570));
+        assert_eq!(scaled_window_size(100, 2.0), (2200, 1140));
+        assert_eq!(scaled_window_size(50, 2.0), (1100, 570));
+    }
+
+    #[test]
+    fn default_window_size_is_never_below_the_design_size() {
+        let (w, h) = default_window_size();
+        assert!(w >= WINDOW_W, "default width {w} below design width");
+        assert!(h >= WINDOW_H, "default height {h} below design height");
+        assert_eq!((w, h), sanitize_size((w, h)));
+    }
+
+    #[test]
+    fn resize_timeout_only_expires_latest_request() {
+        let params = Arc::new(PejvakRvbParams::default());
+        let first = begin_resize_request(&params, (1210, 627));
+        assert!(params.resize_active.load(Ordering::Relaxed));
+        assert_eq!(*params.pending_size.lock().unwrap(), Some((1210, 627)));
+        assert_eq!(*params.fixed_size.lock().unwrap(), Some((1210, 627)));
+
+        let second = begin_resize_request(&params, (1320, 684));
+        assert!(second > first, "generation token must advance");
+        assert!(params.resize_active.load(Ordering::Relaxed));
+
+        // A stale timeout from the first click must not touch the new request.
+        assert!(!expire_resize_request(&params, first, (1210, 627)));
+        assert!(params.resize_active.load(Ordering::Relaxed));
+        assert_eq!(*params.pending_size.lock().unwrap(), Some((1320, 684)));
+
+        // The current timeout expires the window and clears the target.
+        assert!(expire_resize_request(&params, second, (1320, 684)));
+        assert!(!params.resize_active.load(Ordering::Relaxed));
+        assert_eq!(*params.pending_size.lock().unwrap(), None);
+        assert_eq!(*params.fixed_size.lock().unwrap(), Some((1320, 684)));
+    }
+
+    #[test]
+    fn resize_timeout_is_stale_even_for_repeated_target() {
+        let params = Arc::new(PejvakRvbParams::default());
+        let first = begin_resize_request(&params, (1210, 627));
+        let second = begin_resize_request(&params, (1210, 627));
+        assert!(!expire_resize_request(&params, first, (1210, 627)));
+        assert!(params.resize_active.load(Ordering::Relaxed));
+        assert_eq!(*params.pending_size.lock().unwrap(), Some((1210, 627)));
+        assert!(expire_resize_request(&params, second, (1210, 627)));
+        assert_eq!(*params.pending_size.lock().unwrap(), None);
+    }
 }

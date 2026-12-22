@@ -3,7 +3,7 @@
 use super::theme::{lerp_color, Theme, KILL_RED};
 use super::*;
 use egui::{self, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use nice_plug::prelude::{Param, ParamSetter};
+use nice_plug::prelude::Param;
 
 #[inline]
 pub fn hover_tip(resp: egui::Response, text: impl Into<String>) -> egui::Response {

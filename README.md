@@ -7,7 +7,7 @@
 
 **A Professional Hybrid Algorithmic Reverb — Dual Engine. Pure Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue?style=for-the-badge&logo=github)](https://github.com/Pejvak-DSP/PejvakRVB/releases)
+[![Version](https://img.shields.io/badge/version-1.2.1-blue?style=for-the-badge&logo=github)](https://github.com/Pejvak-DSP/PejvakRVB/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-success?style=for-the-badge)](LICENSE)
 [![Rust](https://img.shields.io/badge/Built_with-Rust_🦀-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux-lightgrey?style=for-the-badge)](https://github.com/Pejvak-DSP/PejvakRVB/releases)
@@ -91,18 +91,30 @@ The DSP core uses the [`wide`](https://crates.io/crates/wide) crate to vectorize
 
 The `wide` crate maps these operations to the widest vector instructions enabled at compile time (AVX on x86_64, NEON on ARM, with an SSE2 / scalar fallback elsewhere). **No FMA is used, and no reassociation is performed** — every SIMD operation is mathematically identical to the scalar reference, so the output is bit-for-bit the same as the non-SIMD path. This is enforced by the test suite.
 
+### 🪶 Low CPU Footprint
+
+A reverb is usually one of several plugins on a busy session, so PEJVAK RVB is built to stay out of the way:
+
+- **It sleeps when the signal does.** Smart Idle puts `process()` to sleep after **0.5 s** below **−100 dBFS**, so an instance on a muted or silent track costs almost nothing. A hysteresis band prevents flapping on borderline signals, and the buffers are cleared on wake so no tail bleeds through.
+- **The audio thread does no bookkeeping.** Zero heap allocation, no locks, and no I/O inside `process()`; every buffer is sized in `activate()` and reused in place.
+- **Parameters are pushed only when they change.** A static preset performs no per-block parameter work — the plugin compares each value against the last one it sent to the DSP and skips the call when they match.
+- **The UI is not a 60 fps render loop.** egui repaints on input, on short fade animations, and on a **10 Hz** idle poll, so a window sitting in the background does not keep re-rendering the whole canvas.
+- **`f64` DSP with vectorised hot loops.** The three most expensive per-sample stages run four lanes at a time, with no accuracy trade-off (see above).
+
 ### 🚀 Everything Else
 
 - 🕹️ **Drag-and-Drop Signal Chain** with smooth animations and cursor feedback.
 - ↩️ **Undo / Redo:** 50 steps with parameter-name tooltips. Undo never cuts the reverb tail.
 - 🛑 **TX Kill Switch:** One-click master switch for all six texture layers and ILLUSION.
 - 🎛️ **100 Factory Presets** across 16 color-coded categories.
-- 🎨 **Dark / Light theme**, resizable UI (70% – 300%) with native aspect-ratio locking.
+- 🎨 **Dark / Light theme** and a DPI-aware **Size** menu (70 % – 300 %). Only the menu changes the window size: hosts clamp every edge/corner drag back to the last chosen size.
 - ⌨️ **DAW Shortcut Forwarding:** Use DAW shortcuts (Space, Numpad, etc.) directly from the plugin window without focus loss.
 - 📖 **Bundled HTML Manual** with a sticky header, live search, and print-to-PDF support.
 - 🔄 **Check for Updates:** Built-in update checker with SHA-256 verified downloads.
 - 💾 **Full State Persistence:** Preset name, texture chain order, theme, global window size, and UI preferences all survive a host reload.
-- 🧹 **Clippy-clean, bit-identical DSP:** Every output-stage gain is per-sample smoothed, neutral settings are covered by `*_is_bit_identical` tests, and **54 tests** (42 DSP + 12 plugin) pass on every release.
+- 🪶 **Low CPU footprint:** Smart Idle sleep when silent, a zero-allocation audio thread, SIMD hot loops, and a UI that idles at 10 repaints per second.
+- 🧹 **Clippy-clean, bit-identical DSP:** Every output-stage gain is per-sample smoothed, neutral settings are covered by `*_is_bit_identical` tests, and **86 tests** (48 DSP + 38 plugin) pass on every release.
+- 🧩 **Host-robust windowing:** physical-pixel size persistence, per-instance preset dialogs, and a vendored `baseview` patch that removes the FL Studio repaint loop.
 
 ---
 
@@ -139,7 +151,7 @@ The **Check for Updates** menu option is designed to be safe by default:
 ## 📸 Screenshots
 
 <div align="center">
-  <img src="screenshots/main.png" alt="CloudSeed Engine" width="800"/>
+  <img src="screenshots/cloud.png" alt="CloudSeed Engine" width="800"/>
   <br>
   <i>CloudSeed Engine — Warm and Dense</i>
 </div>
@@ -164,16 +176,15 @@ The **Check for Updates** menu option is designed to be safe by default:
 
 ## 📦 Installation
 
-Download the installer for your platform from the [Releases](https://github.com/Pejvak-DSP/PejvakRVB/releases) page. Every release is built automatically by GitHub Actions on every supported platform.
+Download the installer for your platform from the [Releases](https://github.com/Pejvak-DSP/PejvakRVB/releases) page. Every release is tested on Linux (DSP + plugin tests + clippy) and Windows (plugin tests) and built automatically by GitHub Actions on every supported platform.
 
 ### 🪟 Windows
 
 Download **`PEJVAK-RVB-windows-x64-setup.exe`** and run it. The self-extracting installer:
 
-1. Removes the *Mark of the Web* flag from the bundled plugin files (so Windows SmartScreen stops warning on load).
-2. Creates the required VST3 and CLAP directories if they do not exist.
-3. Copies `PEJVAK RVB.vst3` into `C:\Program Files\Common Files\VST3\` and `Pejvak_RVB.clap` into `C:\Program Files\Common Files\CLAP\`.
-4. Pauses for confirmation once installation completes.
+1. Copies the `Pejvak_RVB.vst3` bundle into `C:\Program Files\Common Files\VST3\Pejvak_RVB.vst3\` and `Pejvak_RVB.clap` into `C:\Program Files\Common Files\CLAP\`.
+2. Removes the *Mark of the Web* flag from the installed plugin files (so Windows Defender stops scanning them on every first load).
+3. Offers to open the project page once installation completes.
 
 > **Note:** If Windows SmartScreen warns about the installer, click **More info → Run anyway**. This warning will disappear once the installer is code-signed with an Authenticode certificate.
 
@@ -181,26 +192,26 @@ Download **`PEJVAK-RVB-windows-x64-setup.exe`** and run it. The self-extracting 
 
 Download **`PEJVAK-RVB-macos-universal.pkg`** and double-click it. This is a standard Apple package installer that:
 
-1. Installs the VST3 and CLAP bundles into `~/Library/Audio/Plug-Ins/`.
-2. Removes the Gatekeeper quarantine attribute from both plugins.
+1. Installs the VST3 and CLAP bundles into `/Library/Audio/Plug-Ins/VST3/` and `/Library/Audio/Plug-Ins/CLAP/` (system-wide; the installer prompts for an administrator password).
+2. Installs universal binaries that run natively on both Apple Silicon and Intel Macs.
 
-> **Note:** The package is universal — it runs natively on both Apple Silicon and Intel Macs.
+> **Note:** The plugin bundles are ad-hoc signed for free distribution and are **not notarized by Apple**; the `.pkg` is not Developer ID signed. On first launch macOS may show a Gatekeeper warning: open System Settings → Privacy & Security → **Open Anyway**, or remove the quarantine attribute from the installed bundles with `xattr -dr com.apple.quarantine`. For a per-user install without administrator rights, download the portable ZIP from the Releases page.
 
 ### 🐧 Linux
 
-Download **`PEJVAK-RVB-linux-x64.tar.gz`**, extract it, and run the following commands from the extracted folder:
+Download **`PEJVAK-RVB-linux-x64.tar.gz`** (portable) or **`PEJVAK-RVB-linux-x64.deb`** (Debian/Ubuntu package; install with `sudo apt install ./PEJVAK-RVB-linux-x64.deb`). For the portable archive, extract it and place the files as follows:
 
 ```bash
 # VST3
-mkdir -p ~/.vst3/"PEJVAK RVB.vst3"/Contents/x86_64-linux
-cp "PEJVAK RVB.vst3/Contents/x86_64-linux/PEJVAK RVB.so" ~/.vst3/"PEJVAK RVB.vst3"/Contents/x86_64-linux/
+mkdir -p ~/.vst3/Pejvak_RVB.vst3/Contents/x86_64-linux
+cp Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so ~/.vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/
 
 # CLAP
 mkdir -p ~/.clap
 cp Pejvak_RVB.clap ~/.clap/
 ```
 
-> **Note:** The Linux build is compiled against the current Ubuntu LTS toolchain. It requires the standard `libx11`, `libxcb`, `libgl1`, and `libasound2` packages to be installed (they almost always are on a desktop system).
+> **Note:** The Linux build is compiled against the current Ubuntu LTS toolchain. The `.deb` package declares its runtime dependencies automatically; the portable build expects the standard `libx11`, `libxcb`, `libgl1`, and `libasound2` packages to be installed (they almost always are on a desktop system).
 
 ### 🔄 Updating
 
@@ -227,15 +238,17 @@ cargo nice-plug bundle Pejvak_RVB --release
 
 The bundled plugins will appear in `target/bundled/`.
 
+> **Note:** The workspace pins `baseview` to the patched copy in `vendor/baseview` via `[patch.crates-io]`. That patch fixes the FL Studio UI-thread repaint loop, so keep both `vendor/` and the `[patch.crates-io]` section when you clone or update the repository.
+
 ### ✅ Verifying the Build
 
 The DSP suite is bit-identical by design — every neutral/default value is covered by a `*_is_bit_identical` test, every stability-critical stage has a `*_keeps_network_stable` test, and every SIMD path is validated against the scalar reference. Before running the bundled plugins:
 
 ```bash
-# 42 DSP tests, all passing
+# 48 DSP tests (41 unit + 7 block-size integration), all passing
 cargo test -p fdn_reverb_core
 
-# 12 plugin tests (XML parser, parameter handling, updater, string parsing)
+# 38 plugin tests (XML parser/preset I/O, parameter handling, resize/timeout, updater, string parsing)
 cargo test -p Pejvak_RVB
 
 # zero warnings across both crates, including tests
@@ -274,25 +287,28 @@ PejvakRVB/
 │   ├── fonts/
 │   └── src/
 │       ├── lib.rs          ← Plugin definition & audio thread
+│       ├── diag.rs         ← Opt-in `diag-log` tracing (off in releases)
 │       ├── editor/         ← Modular egui interface
-│       │   ├── mod.rs      ← Root, window resizing, keyboard forwarding
-│       │   ├── header.rs   ← Menus, tabs, toggles
+│       │   ├── mod.rs      ← Root, size sync, resize requests, keyboard forwarding
+│       │   ├── header.rs   ← Menus (incl. Size), tabs, toggles
 │       │   ├── pages.rs    ← MAIN and TEXTURE page layouts
 │       │   ├── widgets.rs  ← Knobs, faders, custom UI components
 │       │   ├── theme.rs    ← Dark/Light theme definitions
 │       │   ├── xml.rs      ← Preset saving/loading & state snapshots
 │       │   ├── presets_ui.rs ← Preset browser menu
+│       │   ├── param_ext.rs ← Typed parameter setter helper
 │       │   └── overlay.rs  ← About modal, update modal, disabled overlay
 │       ├── updater.rs      ← GitHub release checker
 │       ├── manual.rs       ← HTML manual loader
 │       └── presets.rs      ← 100 factory presets
+├── vendor/baseview/        ← Patched baseview (Win32 WM_PAINT fix)
 ├── manual/                 ← Bundled HTML manual + logo
 ├── screenshots/            ← README images
 ├── .github/workflows/      ← Release CI (release.yml)
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── LICENSE
-└── Cargo.toml              ← Workspace root
+└── Cargo.toml              ← Workspace root ([patch.crates-io] → vendor/baseview)
 ```
 
 ---

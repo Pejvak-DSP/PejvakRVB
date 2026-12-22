@@ -5,7 +5,6 @@ use super::widgets::*;
 use super::*;
 use crate::PejvakRvbParams;
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use nice_plug::prelude::ParamSetter;
 use std::sync::Arc;
 
 pub fn draw_main_page(

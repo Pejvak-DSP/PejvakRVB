@@ -4,6 +4,11 @@ members = [
     "Pejvak_RVB",
 ]
 resolver = "2"
+exclude = ["vendor"]
+
+# Local patches (see vendor/baseview).
+[patch.crates-io]
+baseview = { path = "vendor/baseview" }
 
 [profile.release]
 opt-level = 3

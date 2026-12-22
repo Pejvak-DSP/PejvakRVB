@@ -490,10 +490,9 @@ impl ReverbChannel {
         }
 
         // Completely zero if no input present (anti-CPU-spike gate, matches C++).
-        for i in 0..n {
-            let v = self.temp_buffer[i];
-            if v * v < 0.000_000_001 {
-                self.temp_buffer[i] = 0.0;
+        for v in self.temp_buffer.iter_mut().take(n) {
+            if *v * *v < 0.000_000_001 {
+                *v = 0.0;
             }
         }
 
@@ -566,8 +565,8 @@ impl ReverbChannel {
                 }
             }
             let per_line_gain = 1.0 / (self.line_count as f64).sqrt();
-            for i in 0..n {
-                self.temp_buffer[i] *= per_line_gain;
+            for sample in self.temp_buffer.iter_mut().take(n) {
+                *sample *= per_line_gain;
             }
         }
 

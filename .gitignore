@@ -37,3 +37,7 @@ Desktop.ini
 repomix-output.xml
 repomix.config.json
 repomix-instruction.md
+
+# ---- OpenCode worktrees ----
+.worktrees/
+opencode.json

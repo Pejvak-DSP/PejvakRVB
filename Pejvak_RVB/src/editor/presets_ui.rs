@@ -1,12 +1,12 @@
 //! Preset browser UI.
 
 use super::theme::Theme;
+use super::ParamSetter;
 use super::widgets::*;
 use super::xml::*;
 use crate::presets::{CATEGORIES, FACTORY_PRESETS};
 use crate::PejvakRvbParams;
 use egui::{self, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use nice_plug::prelude::ParamSetter;
 use std::sync::Arc;
 
 pub fn preset_menu(
@@ -406,8 +406,8 @@ pub fn preset_menu(
                 apply_factory_preset(p, s, preset);
                 *current = preset.name.to_string();
             }
-            Action::Save => spawn_save_dialog(),
-            Action::Load => spawn_load_dialog(),
+            Action::Save => spawn_save_dialog(&p.preset_dialog),
+            Action::Load => spawn_load_dialog(&p.preset_dialog),
             Action::UserPreset(name) => {
                 if let Some(dir) = user_presets_dir() {
                     let path = dir.join(format!("{}.xml", name));

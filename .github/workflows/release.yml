@@ -4,9 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
 
+# Least privilege by default; only the release job may create releases.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ==========================================================================
@@ -36,29 +38,49 @@ jobs:
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           CARGO_VERSION=$(grep -m1 '^version = ' Pejvak_RVB/Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
-          echo "Tag version:   $TAG_VERSION"
-          echo "Cargo version: $CARGO_VERSION"
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "❌ Tag $GITHUB_REF_NAME does not match Pejvak_RVB/Cargo.toml version $CARGO_VERSION"
+          CORE_VERSION=$(grep -m1 '^version = ' fdn_reverb_core/Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+          echo "Tag version:      $TAG_VERSION"
+          echo "Plugin version:   $CARGO_VERSION"
+          echo "Core version:     $CORE_VERSION"
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ] || [ "$TAG_VERSION" != "$CORE_VERSION" ]; then
+            echo "❌ Tag $GITHUB_REF_NAME does not match Pejvak_RVB/Cargo.toml ($CARGO_VERSION) / fdn_reverb_core/Cargo.toml ($CORE_VERSION)"
             exit 1
           fi
           echo "✅ Versions match"
 
       - name: Run DSP tests
-        run: cargo test -p fdn_reverb_core
+        run: cargo test -p fdn_reverb_core --locked
 
       - name: Run plugin tests
-        run: cargo test -p Pejvak_RVB
+        run: cargo test -p Pejvak_RVB --locked
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # ==========================================================================
+  # Windows tests — independent job, required before any platform build
+  # ==========================================================================
+  test-windows:
+    name: Test Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run plugin tests
+        run: cargo test -p Pejvak_RVB --locked
 
   # ==========================================================================
   # Windows Build & Installer + Portable
   # ==========================================================================
   build-windows:
     name: Build Windows
-    needs: [test]
+    needs: [test, test-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -74,7 +96,36 @@ jobs:
         run: cargo install cargo-nice-plug --locked --version 0.1.1
 
       - name: Build Plugin
-        run: cargo nice-plug bundle Pejvak_RVB --release
+        run: cargo nice-plug bundle Pejvak_RVB --release --locked
+
+      - name: Verify bundled plugin files exist
+        shell: pwsh
+        run: |
+          $requiredDirs = @(
+            "target\bundled\Pejvak_RVB.vst3"
+          )
+          foreach ($d in $requiredDirs) {
+            if (-not (Test-Path -LiteralPath $d -PathType Container)) {
+              Write-Error "Required VST3 bundle directory missing: $d"
+              exit 1
+            }
+          }
+          $requiredFiles = @(
+            "target\bundled\Pejvak_RVB.clap",
+            "target\bundled\Pejvak_RVB.vst3\Contents\x86_64-win\Pejvak_RVB.vst3"
+          )
+          foreach ($p in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              Write-Error "Required bundle file missing: $p"
+              exit 1
+            }
+            if ((Get-Item -LiteralPath $p).Length -le 0) {
+              Write-Error "Required bundle file is empty: $p"
+              exit 1
+            }
+          }
+          Write-Host "Bundled plugin files verified:"
+          $requiredFiles | ForEach-Object { Get-Item -LiteralPath $_ | Select-Object FullName, Length }
 
       # Unblock the bundled plugin files BEFORE the Inno Setup installer
       # collects them. Files produced by `cargo` on the runner normally
@@ -184,12 +235,67 @@ jobs:
                      Select-Object -First 1).FullName
           }
           if (-not $iscc) { Write-Error "ISCC.exe not found"; exit 1 }
+
+          # Validate installer inputs immediately before compiling.
+          if (-not (Test-Path -LiteralPath "target\bundled\Pejvak_RVB.vst3" -PathType Container)) {
+            Write-Error "VST3 bundle directory missing before installer compile: target\bundled\Pejvak_RVB.vst3"
+            exit 1
+          }
+          $installerInputs = @(
+            "target\bundled\Pejvak_RVB.vst3\Contents\x86_64-win\Pejvak_RVB.vst3",
+            "target\bundled\Pejvak_RVB.clap"
+          )
+          foreach ($inputPath in $installerInputs) {
+            if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
+              Write-Error "Required installer input missing before compile: $inputPath"
+              exit 1
+            }
+            if ((Get-Item -LiteralPath $inputPath).Length -le 0) {
+              Write-Error "Required installer input is empty before compile: $inputPath"
+              exit 1
+            }
+          }
+
           & $iscc /Q installer.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
           $exe = "installer-output\PEJVAK-RVB-windows-x64-setup.exe"
-          if (-not (Test-Path $exe)) { Write-Error "EXE missing"; exit 1 }
-          Get-Item $exe | Select-Object Name, Length
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Write-Error "EXE missing"; exit 1 }
+          $exeInfo = Get-Item -LiteralPath $exe
+          if ($exeInfo.Length -le 0) { Write-Error "Installer EXE is empty"; exit 1 }
+
+          $iss = Get-Content -Raw -LiteralPath "installer.iss"
+          $requiredEntries = @(
+            'Source: "target\bundled\Pejvak_RVB.vst3\*"; DestDir: "{commoncf}\VST3\Pejvak_RVB.vst3"',
+            'Source: "target\bundled\Pejvak_RVB.clap"; DestDir: "{commoncf}\CLAP"'
+          )
+          foreach ($entry in $requiredEntries) {
+            if (-not $iss.Contains($entry)) {
+              Write-Error "installer.iss is missing expected payload entry: $entry"
+              exit 1
+            }
+          }
+
+          $exeFull = (Resolve-Path -LiteralPath $exe).Path
+          $fs = [System.IO.File]::OpenRead($exeFull)
+          try {
+            $hdr = New-Object byte[] 2
+            $read = $fs.Read($hdr, 0, 2)
+            if ($read -ne 2 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+              Write-Error "Installer output is not a valid PE executable: $exe"
+              exit 1
+            }
+          } finally {
+            $fs.Dispose()
+          }
+
+          $productVersion = $exeInfo.VersionInfo.ProductVersion
+          if (-not $productVersion -or -not $productVersion.StartsWith($env:APP_VERSION)) {
+            Write-Error "Installer ProductVersion '$productVersion' does not match APP_VERSION '$env:APP_VERSION'"
+            exit 1
+          }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $exe
+          Get-Item -LiteralPath $exe | Select-Object Name, Length
 
       - name: Create Portable ZIP
         shell: pwsh
@@ -259,6 +365,45 @@ jobs:
                            -Force
 
           Get-Item "PEJVAK-RVB-windows-x64-portable.zip" | Select-Object Name, Length
+          if (-not (Test-Path -LiteralPath "installer-output\PEJVAK-RVB-windows-x64-setup.exe" -PathType Leaf)) {
+            Write-Error "Installer output missing"
+            exit 1
+          }
+          if (-not (Test-Path -LiteralPath "PEJVAK-RVB-windows-x64-portable.zip" -PathType Leaf)) {
+            Write-Error "Portable ZIP missing"
+            exit 1
+          }
+
+          $zip = "PEJVAK-RVB-windows-x64-portable.zip"
+          if ((Get-Item -LiteralPath $zip).Length -le 0) {
+            Write-Error "Portable ZIP is empty"
+            exit 1
+          }
+          $extractDir = Join-Path $env:RUNNER_TEMP "pejvak-portable-zip-check"
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
+          if (-not (Test-Path -LiteralPath (Join-Path $extractDir "Pejvak_RVB.vst3") -PathType Container)) {
+            Write-Error "Portable ZIP is missing expected bundle directory: Pejvak_RVB.vst3"
+            exit 1
+          }
+          $portableRequired = @(
+            "Pejvak_RVB.vst3\Contents\x86_64-win\Pejvak_RVB.vst3",
+            "Pejvak_RVB.clap",
+            "README.txt"
+          )
+          foreach ($rel in $portableRequired) {
+            $f = Join-Path $extractDir $rel
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+              Write-Error "Portable ZIP is missing expected file: $rel"
+              exit 1
+            }
+            if ((Get-Item -LiteralPath $f).Length -le 0) {
+              Write-Error "Portable ZIP file is empty: $rel"
+              exit 1
+            }
+          }
+          Remove-Item -LiteralPath $extractDir -Recurse -Force
+          Write-Host "Portable ZIP integrity and contents verified."
 
       - uses: actions/upload-artifact@v5
         with:
@@ -272,7 +417,8 @@ jobs:
   # ==========================================================================
   build-macos:
     name: Build macOS
-    needs: [test]
+    needs: [test, test-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -288,58 +434,147 @@ jobs:
         run: cargo install cargo-nice-plug --locked --version 0.1.1
 
       - name: Build for Apple Silicon
-        run: cargo nice-plug bundle Pejvak_RVB --release --target aarch64-apple-darwin
+        run: cargo nice-plug bundle Pejvak_RVB --release --locked --target aarch64-apple-darwin
 
       - name: Build for Intel
-        run: cargo nice-plug bundle Pejvak_RVB --release --target x86_64-apple-darwin
+        run: cargo nice-plug bundle Pejvak_RVB --release --locked --target x86_64-apple-darwin
 
       - name: Create Universal Binary
         run: |
+          for f in \
+            target/aarch64-apple-darwin/release/libPejvak_RVB.dylib \
+            target/x86_64-apple-darwin/release/libPejvak_RVB.dylib; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: expected built dylib missing: $f"
+              find target -maxdepth 4 -name 'libPejvak_RVB*' 2>/dev/null || true
+              exit 1
+            fi
+          done
           lipo -create \
             target/aarch64-apple-darwin/release/libPejvak_RVB.dylib \
             target/x86_64-apple-darwin/release/libPejvak_RVB.dylib \
             -output /tmp/libPejvak_RVB_universal.dylib
           strip -x /tmp/libPejvak_RVB_universal.dylib
           lipo -info /tmp/libPejvak_RVB_universal.dylib
+          ARCHS=$(lipo -archs /tmp/libPejvak_RVB_universal.dylib)
+          echo "Universal architectures: $ARCHS"
+          case "$ARCHS" in
+            *arm64*) ;;
+            *) echo "ERROR: universal binary is missing the arm64 slice"; exit 1 ;;
+          esac
+          case "$ARCHS" in
+            *x86_64*) ;;
+            *) echo "ERROR: universal binary is missing the x86_64 slice"; exit 1 ;;
+          esac
 
       - name: Locate Bundle Directory
         run: |
-          BUNDLE_VST3=$(find target -maxdepth 6 -type d -name "Pejvak_RVB.vst3" 2>/dev/null | head -1)
-          if [ -z "$BUNDLE_VST3" ]; then
-            echo "ERROR: Could not locate Pejvak_RVB.vst3 bundle."
-            ls -la target/ target/bundled/ 2>/dev/null || true
+          VST3_CANDIDATES=$(find target -maxdepth 6 -type d -name "Pejvak_RVB.vst3" 2>/dev/null || true)
+          CLAP_CANDIDATES=$(find target -maxdepth 6 -type d -name "Pejvak_RVB.clap" 2>/dev/null || true)
+          count_candidates() {
+            if [ -z "$1" ]; then
+              echo 0
+            else
+              printf '%s\n' "$1" | wc -l | tr -d ' '
+            fi
+          }
+          VST3_COUNT=$(count_candidates "$VST3_CANDIDATES")
+          CLAP_COUNT=$(count_candidates "$CLAP_CANDIDATES")
+          echo "=== VST3 bundle candidates ($VST3_COUNT) ==="
+          printf '%s\n' "$VST3_CANDIDATES"
+          echo "=== CLAP bundle candidates ($CLAP_COUNT) ==="
+          printf '%s\n' "$CLAP_CANDIDATES"
+
+          if [ "$VST3_COUNT" -ne 1 ]; then
+            echo "ERROR: expected exactly one Pejvak_RVB.vst3 bundle under target/, found $VST3_COUNT"
             exit 1
           fi
-          BUNDLE_DIR=$(dirname "$BUNDLE_VST3")
+          if [ "$CLAP_COUNT" -ne 1 ]; then
+            echo "ERROR: expected exactly one Pejvak_RVB.clap bundle under target/, found $CLAP_COUNT"
+            exit 1
+          fi
+
+          BUNDLE_VST3="$VST3_CANDIDATES"
+          BUNDLE_CLAP="$CLAP_CANDIDATES"
+          VST3_DIR=$(dirname "$BUNDLE_VST3")
+          CLAP_DIR=$(dirname "$BUNDLE_CLAP")
+          if [ "$VST3_DIR" != "$CLAP_DIR" ]; then
+            echo "ERROR: VST3 bundle ($BUNDLE_VST3) and CLAP bundle ($BUNDLE_CLAP) are not in the same directory."
+            exit 1
+          fi
+          BUNDLE_DIR="$VST3_DIR"
+          if [ ! -d "$BUNDLE_VST3" ] || [ ! -d "$BUNDLE_CLAP" ]; then
+            echo "ERROR: discovered bundle paths are not directories: $BUNDLE_VST3 / $BUNDLE_CLAP"
+            exit 1
+          fi
           echo "BUNDLE_DIR=$BUNDLE_DIR" >> "$GITHUB_ENV"
-          echo "Found: $BUNDLE_DIR"
+          echo "Found single valid bundle directory: $BUNDLE_DIR"
 
       - name: Replace Binary with Universal Dylib
         run: |
-          MACOS_BIN_DIRS=$(find "$BUNDLE_DIR" -type d -path "*/Contents/MacOS")
-          if [ -z "$MACOS_BIN_DIRS" ]; then
-            echo "ERROR: No Contents/MacOS/ directory found."
+          # Replace ONLY the explicitly expected plugin executables:
+          #   Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB
+          #   Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB
+          # Every other bundle file must remain untouched.
+          VST3_BIN="$BUNDLE_DIR/Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB"
+          CLAP_BIN="$BUNDLE_DIR/Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB"
+          for bin in "$VST3_BIN" "$CLAP_BIN"; do
+            if [ ! -f "$bin" ]; then
+              echo "ERROR: expected macOS plugin executable is missing: $bin"
+              ls -laR "$BUNDLE_DIR" || true
+              exit 1
+            fi
+          done
+
+          replaced=0
+          for bin in "$VST3_BIN" "$CLAP_BIN"; do
+            cp /tmp/libPejvak_RVB_universal.dylib "$bin"
+            chmod +x "$bin"
+            echo "Replaced executable: $bin"
+            lipo -info "$bin"
+            if ! BIN_ARCHS=$(lipo -archs "$bin"); then
+              echo "ERROR: lipo -archs failed for $bin"
+              exit 1
+            fi
+            echo "Architectures for $bin: $BIN_ARCHS"
+            case "$BIN_ARCHS" in
+              *arm64*) ;;
+              *) echo "ERROR: $bin is missing the arm64 slice"; exit 1 ;;
+            esac
+            case "$BIN_ARCHS" in
+              *x86_64*) ;;
+              *) echo "ERROR: $bin is missing the x86_64 slice"; exit 1 ;;
+            esac
+            replaced=$((replaced + 1))
+          done
+          if [ "$replaced" -ne 2 ]; then
+            echo "ERROR: expected exactly two plugin executables to be replaced, replaced $replaced"
             exit 1
           fi
-          echo "$MACOS_BIN_DIRS" | while IFS= read -r dir; do
-            find "$dir" -type f -exec cp /tmp/libPejvak_RVB_universal.dylib {} \;
-            find "$dir" -type f -exec chmod +x {} \;
-          done
-          find "$BUNDLE_DIR" -type f -path "*/Contents/MacOS/*" -exec lipo -info {} \;
+          echo "Universal binary replacement verified for both VST3 and CLAP executables."
 
-      # Ad-hoc codesign the bundles. Apple Silicon (arm64) refuses to
-      # load unsigned binaries. `cargo` used to sign automatically on
-      # older macOS, but the safe path is to sign explicitly after
-      # lipo/strip, which invalidates any pre-existing signature.
-      # `-s -` means ad-hoc signing, which requires no certificate.
-      - name: Ad-hoc sign universal bundles
+      # Ad-hoc codesign the bundles. Free distribution only: no Developer ID,
+      # no paid certificate, and no Apple notarization. Apple Silicon (arm64)
+      # refuses to load unsigned binaries, so ad-hoc signing is still required.
+      # `-s -` means ad-hoc signing; `--deep` signs nested code too.
+      - name: Ad-hoc sign universal bundles (free distribution, not notarized)
         run: |
           codesign --force --deep -s - "$BUNDLE_DIR/Pejvak_RVB.vst3"
           codesign --force --deep -s - "$BUNDLE_DIR/Pejvak_RVB.clap"
-          echo "=== VST3 signature ==="
+
+          if ! codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR/Pejvak_RVB.vst3"; then
+            echo "ERROR: codesign verification failed for Pejvak_RVB.vst3"
+            exit 1
+          fi
+          if ! codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR/Pejvak_RVB.clap"; then
+            echo "ERROR: codesign verification failed for Pejvak_RVB.clap"
+            exit 1
+          fi
+
+          echo "=== Informational signature details (not verification) ==="
           codesign -dv "$BUNDLE_DIR/Pejvak_RVB.vst3" 2>&1 | head -5
-          echo "=== CLAP signature ==="
           codesign -dv "$BUNDLE_DIR/Pejvak_RVB.clap" 2>&1 | head -5
+          echo "Builds are ad-hoc signed for free distribution and are NOT notarized by Apple."
 
       - name: Create Portable ZIP
         run: |
@@ -356,6 +591,11 @@ jobs:
 
           This is the portable version of the PEJVAK RVB plugin.
           It runs natively on both Apple Silicon and Intel Macs.
+
+          SIGNING STATUS
+          --------------
+          This build is ad-hoc signed for free distribution and is NOT
+          notarized by Apple. It is not Developer ID signed.
 
           MANUAL INSTALLATION
           -------------------
@@ -403,7 +643,48 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent portable \
             PEJVAK-RVB-macos-universal-portable.zip
 
-          ls -lh PEJVAK-RVB-macos-universal-portable.zip
+          ZIP="PEJVAK-RVB-macos-universal-portable.zip"
+          ls -lh "$ZIP"
+          if [ ! -s "$ZIP" ]; then
+            echo "ERROR: macOS portable ZIP is missing or empty: $ZIP"
+            exit 1
+          fi
+          if ! unzip -t "$ZIP" >/dev/null; then
+            echo "ERROR: macOS portable ZIP failed integrity test"
+            exit 1
+          fi
+          ZIP_ENTRIES=$(unzip -Z1 "$ZIP")
+          printf '%s\n' "$ZIP_ENTRIES"
+          for required in \
+            "portable/Pejvak_RVB.vst3/" \
+            "portable/Pejvak_RVB.clap/"; do
+            if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fq "$required"; then
+              echo "ERROR: macOS portable ZIP is missing expected bundle: $required"
+              exit 1
+            fi
+          done
+          for required in \
+            "portable/Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB" \
+            "portable/Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB" \
+            "portable/README.txt"; do
+            if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fxq "$required"; then
+              echo "ERROR: macOS portable ZIP is missing expected file: $required"
+              exit 1
+            fi
+          done
+          ZIP_CHECK_DIR=$(mktemp -d "$RUNNER_TEMP/pejvak-macos-zip.XXXXXX")
+          unzip -q "$ZIP" -d "$ZIP_CHECK_DIR"
+          for required in \
+            "portable/Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB" \
+            "portable/Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB" \
+            "portable/README.txt"; do
+            if [ ! -s "$ZIP_CHECK_DIR/$required" ]; then
+              echo "ERROR: macOS portable ZIP extracted file missing or empty: $required"
+              exit 1
+            fi
+          done
+          rm -rf "$ZIP_CHECK_DIR"
+          echo "macOS portable ZIP integrity and contents verified."
 
       - name: Create PKG payload
         run: |
@@ -447,6 +728,10 @@ jobs:
           <p><code>/Library/Audio/Plug-Ins/VST3/Pejvak_RVB.vst3</code><br>
              <code>/Library/Audio/Plug-Ins/CLAP/Pejvak_RVB.clap</code></p>
           <div class="note">
+            <strong>Signing:</strong> This package is ad-hoc signed for free
+            distribution and is NOT notarized by Apple.
+          </div>
+          <div class="note">
             <strong>Note:</strong> System-wide installation requires
             administrator privileges. The macOS installer will prompt
             for your password. If you prefer a per-user installation
@@ -479,11 +764,132 @@ jobs:
 
       - name: Build final PKG
         run: |
+          PKG="PEJVAK-RVB-macos-universal.pkg"
           productbuild --distribution distribution.xml \
                        --package-path . \
                        --resources resources \
-                       PEJVAK-RVB-macos-universal.pkg
-          ls -lh PEJVAK-RVB-macos-universal.pkg
+                       "$PKG"
+          ls -lh "$PKG"
+          for f in "$PKG" PEJVAK-RVB-macos-universal-portable.zip; do
+            if [ ! -s "$f" ]; then
+              echo "ERROR: expected macOS artifact missing or empty: $f"
+              exit 1
+            fi
+          done
+
+          EXPANDED_PKG=$(mktemp -d "$RUNNER_TEMP/pejvak-macos-pkg.XXXXXX")
+          rmdir "$EXPANDED_PKG"
+          if ! pkgutil --expand-full "$PKG" "$EXPANDED_PKG"; then
+            echo "ERROR: failed to expand final macOS PKG for validation"
+            exit 1
+          fi
+          echo "=== Expanded PKG tree (layout verification) ==="
+          find "$EXPANDED_PKG" -print | sort
+
+          count_paths() {
+            if [ -z "$1" ]; then
+              echo 0
+            else
+              printf '%s\n' "$1" | wc -l | tr -d ' '
+            fi
+          }
+          require_exactly_one() {
+            local label="$1"
+            local matches="$2"
+            local count
+            count=$(count_paths "$matches")
+            echo "=== $label: $count match(es) ==="
+            if [ -n "$matches" ]; then
+              printf '%s\n' "$matches"
+            fi
+            if [ "$count" -ne 1 ]; then
+              echo "ERROR: expected exactly one $label, found $count"
+              exit 1
+            fi
+          }
+
+          # pkgutil --expand-full expands the product archive into metadata and
+          # component package directories; the exact component directory name
+          # is an implementation detail. Match the exact payload suffixes
+          # anywhere under the expanded root and require unique matches.
+          VST3_BIN_MATCHES=$(find "$EXPANDED_PKG" -type f -path "*/Library/Audio/Plug-Ins/VST3/Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB")
+          require_exactly_one "VST3 executable in PKG payload" "$VST3_BIN_MATCHES"
+          CLAP_BIN_MATCHES=$(find "$EXPANDED_PKG" -type f -path "*/Library/Audio/Plug-Ins/CLAP/Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB")
+          require_exactly_one "CLAP executable in PKG payload" "$CLAP_BIN_MATCHES"
+          VST3_DIR_MATCHES=$(find "$EXPANDED_PKG" -type d -path "*/Library/Audio/Plug-Ins/VST3/Pejvak_RVB.vst3")
+          require_exactly_one "VST3 bundle directory in PKG payload" "$VST3_DIR_MATCHES"
+          CLAP_DIR_MATCHES=$(find "$EXPANDED_PKG" -type d -path "*/Library/Audio/Plug-Ins/CLAP/Pejvak_RVB.clap")
+          require_exactly_one "CLAP bundle directory in PKG payload" "$CLAP_DIR_MATCHES"
+          PKG_INFOS=$(find "$EXPANDED_PKG" -type f -name "PackageInfo")
+          require_exactly_one "component PackageInfo in expanded PKG" "$PKG_INFOS"
+
+          PKG_INFO="$PKG_INFOS"
+          if ! grep -q 'identifier="com.pejvakdsp.rvb"' "$PKG_INFO"; then
+            echo "ERROR: component PackageInfo does not contain identifier com.pejvakdsp.rvb: $PKG_INFO"
+            exit 1
+          fi
+          if ! grep -q 'install-location="/"' "$PKG_INFO"; then
+            echo "ERROR: component PackageInfo does not confirm install-location=\"/\" for system-wide paths: $PKG_INFO"
+            exit 1
+          fi
+
+          # Anchor the expected files to the component's expanded payload root
+          # rather than accepting arbitrary suffix matches elsewhere in the tree.
+          COMPONENT_DIR=$(dirname "$PKG_INFO")
+          if [ -d "$COMPONENT_DIR/Payload" ]; then
+            HAS_PAYLOAD_DIR=1
+          else
+            HAS_PAYLOAD_DIR=0
+          fi
+          if [ -d "$COMPONENT_DIR/Library" ]; then
+            HAS_ROOT_LIBRARY=1
+          else
+            HAS_ROOT_LIBRARY=0
+          fi
+          if [ "$HAS_PAYLOAD_DIR" -eq 1 ] && [ "$HAS_ROOT_LIBRARY" -eq 0 ]; then
+            PAYLOAD_ROOT="$COMPONENT_DIR/Payload"
+          elif [ "$HAS_ROOT_LIBRARY" -eq 1 ] && [ "$HAS_PAYLOAD_DIR" -eq 0 ]; then
+            PAYLOAD_ROOT="$COMPONENT_DIR"
+          else
+            echo "ERROR: cannot determine unique expanded payload root beside $PKG_INFO (Payload dir=$HAS_PAYLOAD_DIR, Library dir=$HAS_ROOT_LIBRARY)"
+            find "$COMPONENT_DIR" -maxdepth 3 -print | sort || true
+            exit 1
+          fi
+          echo "Detected expanded payload root: $PAYLOAD_ROOT"
+
+          VST3_BUNDLE="$PAYLOAD_ROOT/Library/Audio/Plug-Ins/VST3/Pejvak_RVB.vst3"
+          CLAP_BUNDLE="$PAYLOAD_ROOT/Library/Audio/Plug-Ins/CLAP/Pejvak_RVB.clap"
+          VST3_PAYLOAD="$VST3_BUNDLE/Contents/MacOS/Pejvak_RVB"
+          CLAP_PAYLOAD="$CLAP_BUNDLE/Contents/MacOS/Pejvak_RVB"
+
+          if [ ! -d "$VST3_BUNDLE" ]; then
+            echo "ERROR: expanded PKG payload is missing VST3 bundle at $VST3_BUNDLE"
+            exit 1
+          fi
+          if [ ! -d "$CLAP_BUNDLE" ]; then
+            echo "ERROR: expanded PKG payload is missing CLAP bundle at $CLAP_BUNDLE"
+            exit 1
+          fi
+          if [ ! -f "$VST3_PAYLOAD" ] || [ ! -s "$VST3_PAYLOAD" ]; then
+            echo "ERROR: expanded PKG VST3 executable is missing or empty: $VST3_PAYLOAD"
+            exit 1
+          fi
+          if [ ! -f "$CLAP_PAYLOAD" ] || [ ! -s "$CLAP_PAYLOAD" ]; then
+            echo "ERROR: expanded PKG CLAP executable is missing or empty: $CLAP_PAYLOAD"
+            exit 1
+          fi
+
+          if [ "$VST3_BIN_MATCHES" != "$VST3_PAYLOAD" ]; then
+            echo "ERROR: unique VST3 executable match is not at the anchored payload path: $VST3_BIN_MATCHES vs $VST3_PAYLOAD"
+            exit 1
+          fi
+          if [ "$CLAP_BIN_MATCHES" != "$CLAP_PAYLOAD" ]; then
+            echo "ERROR: unique CLAP executable match is not at the anchored payload path: $CLAP_BIN_MATCHES vs $CLAP_PAYLOAD"
+            exit 1
+          fi
+
+          echo "Final PKG contents verified: $VST3_PAYLOAD ; $CLAP_PAYLOAD ; $PKG_INFO"
+          rm -rf "$EXPANDED_PKG"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -497,7 +903,8 @@ jobs:
   # ==========================================================================
   build-linux:
     name: Build Linux
-    needs: [test]
+    needs: [test, test-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -521,7 +928,18 @@ jobs:
         run: cargo install cargo-nice-plug --locked --version 0.1.1
 
       - name: Build Plugin
-        run: cargo nice-plug bundle Pejvak_RVB --release
+        run: cargo nice-plug bundle Pejvak_RVB --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Verify bundled plugin files exist
+        run: |
+          for p in "target/bundled/Pejvak_RVB.vst3" "target/bundled/Pejvak_RVB.clap"; do
+            if [ ! -e "$p" ]; then
+              echo "ERROR: required bundle path missing: $p"
+              ls -la target/ target/bundled/ 2>/dev/null || true
+              exit 1
+            fi
+          done
+          find target/bundled -maxdepth 4 -type f | sort
 
       - name: Create DEB package
         run: |
@@ -529,20 +947,198 @@ jobs:
           mkdir -p deb/DEBIAN deb/usr/lib/vst3 deb/usr/lib/clap
           cp -R "target/bundled/Pejvak_RVB.vst3" deb/usr/lib/vst3/
           cp -R "target/bundled/Pejvak_RVB.clap" deb/usr/lib/clap/
+
+          # Explicitly verify the expected VST3 and CLAP ELF plugin binaries are
+          # present and non-empty in the DEB staging tree before dependency
+          # discovery. Both must be included in the ldd pass below.
+          VST3_ELF="deb/usr/lib/vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so"
+          CLAP_ELF="deb/usr/lib/clap/Pejvak_RVB.clap"
+          for elf in "$VST3_ELF" "$CLAP_ELF"; do
+            if [ ! -f "$elf" ]; then
+              echo "ERROR: expected plugin binary missing from DEB staging: $elf"
+              exit 1
+            fi
+            if [ ! -s "$elf" ]; then
+              echo "ERROR: expected plugin binary is empty in DEB staging: $elf"
+              exit 1
+            fi
+          done
+
+          # Derive Depends from the real shared-library linkage instead of
+          # guessing package names. ldd output is captured directly so its
+          # exit status is preserved; unresolved "not found" entries and any
+          # ldd failure abort the job before the DEB metadata is written.
+          if ! SO_FILES=$(find deb/usr/lib/vst3 deb/usr/lib/clap -type f \( -name "*.so" -o -name "*.clap" \) | sort); then
+            echo "ERROR: failed to enumerate DEB ELF binaries"
+            exit 1
+          fi
+          if [ -z "$SO_FILES" ]; then
+            echo "ERROR: no shared objects found in the DEB payload"
+            find deb -type f
+            exit 1
+          fi
+          if ! printf '%s\n' "$SO_FILES" | grep -Fxq "$VST3_ELF"; then
+            echo "ERROR: VST3 ELF binary was not discovered for dependency analysis: $VST3_ELF"
+            exit 1
+          fi
+          if ! printf '%s\n' "$SO_FILES" | grep -Fxq "$CLAP_ELF"; then
+            echo "ERROR: CLAP ELF binary was not discovered for dependency analysis: $CLAP_ELF"
+            exit 1
+          fi
+
+          PKGS=""
+          while IFS= read -r so; do
+            if [ -z "$so" ]; then
+              continue
+            fi
+            echo "=== ldd $so ==="
+            if ! LDD_OUT=$(LC_ALL=C ldd "$so" 2>&1); then
+              echo "ERROR: ldd failed for $so"
+              printf '%s\n' "$LDD_OUT"
+              exit 1
+            fi
+            printf '%s\n' "$LDD_OUT"
+            if printf '%s\n' "$LDD_OUT" | grep -Eq 'not found'; then
+              echo "ERROR: unresolved dynamic dependency reported by ldd for $so:"
+              printf '%s\n' "$LDD_OUT" | grep -E 'not found'
+              exit 1
+            fi
+            UNRESOLVED_LDD=$(printf '%s\n' "$LDD_OUT" | awk '/=>/ && $0 !~ /=> \// {print}')
+            if [ -n "$UNRESOLVED_LDD" ]; then
+              echo "ERROR: unrecognized or unresolved ldd entries for $so:"
+              printf '%s\n' "$UNRESOLVED_LDD"
+              exit 1
+            fi
+            LIB_PATHS=$(printf '%s\n' "$LDD_OUT" | awk '/=> \// {print $3}')
+            if [ -z "$LIB_PATHS" ]; then
+              echo "ERROR: ldd reported no resolved library paths for $so"
+              exit 1
+            fi
+            while IFS= read -r lib; do
+              if [ -z "$lib" ]; then
+                continue
+              fi
+              if [ ! -e "$lib" ]; then
+                echo "ERROR: resolved library path does not exist: $lib"
+                exit 1
+              fi
+              if ! resolved=$(readlink -f -- "$lib"); then
+                echo "ERROR: readlink -f failed for library path: $lib"
+                exit 1
+              fi
+              if [ -z "$resolved" ] || [ ! -e "$resolved" ]; then
+                echo "ERROR: canonical library path does not exist: $lib -> $resolved"
+                exit 1
+              fi
+              if ! DPKG_S_OUT=$(LC_ALL=C dpkg -S "$resolved" 2>/dev/null); then
+                echo "ERROR: no Debian package owns $lib (resolved to $resolved)"
+                exit 1
+              fi
+              PKG_LINE_COUNT=$(printf '%s\n' "$DPKG_S_OUT" | awk 'NF { n++ } END { print n + 0 }')
+              if [ "$PKG_LINE_COUNT" -ne 1 ]; then
+                echo "ERROR: expected exactly one Debian package owner for $lib (resolved to $resolved), found $PKG_LINE_COUNT:"
+                printf '%s\n' "$DPKG_S_OUT"
+                exit 1
+              fi
+              pkg=$(printf '%s\n' "$DPKG_S_OUT" | cut -d: -f1)
+              if [ -z "$pkg" ]; then
+                echo "ERROR: could not extract Debian package name for $lib (resolved to $resolved)"
+                exit 1
+              fi
+              if ! printf '%s' "$pkg" | grep -Eq '^[a-z0-9][a-z0-9+.-]*$'; then
+                echo "ERROR: invalid Debian package name '$pkg' derived from $lib"
+                exit 1
+              fi
+              PKGS="${PKGS}${pkg}"$'\n'
+            done <<< "$LIB_PATHS"
+          done <<< "$SO_FILES"
+          DEPS=$(printf '%s' "$PKGS" | sed '/^$/d' | sort -u | paste -sd, - | sed 's/,/, /g')
+          if [ -z "$DEPS" ]; then
+            echo "ERROR: could not derive Debian package dependencies from ldd"
+            exit 1
+          fi
+          if ! printf '%s' "$DEPS" | grep -Eq '^[a-z0-9][a-z0-9+.-]*(, [a-z0-9][a-z0-9+.-]*)*$'; then
+            echo "ERROR: generated Depends field is malformed: $DEPS"
+            exit 1
+          fi
+          echo "Derived Depends: $DEPS"
+
           cat > deb/DEBIAN/control <<EOF
           Package: pejvak-rvb
           Version: ${VERSION}
           Section: sound
           Priority: optional
           Architecture: amd64
+          Depends: ${DEPS}
           Maintainer: Pejvak DSP <info@pejvakdsp.com>
           Homepage: https://github.com/Pejvak-DSP/PejvakRVB
           Description: PEJVAK RVB — Hybrid Algorithmic Reverb
            Dual-engine algorithmic reverb (CloudSeed + FFDN) with Texture Rack
            and built-in updater. Pure Rust, GPL-3.0-or-later.
           EOF
-          dpkg-deb --build --root-owner-group deb PEJVAK-RVB-linux-x64.deb
-          ls -lh PEJVAK-RVB-linux-x64.deb
+          if ! dpkg-deb --build --root-owner-group deb PEJVAK-RVB-linux-x64.deb; then
+            echo "ERROR: dpkg-deb --build failed"
+            exit 1
+          fi
+          DEB="PEJVAK-RVB-linux-x64.deb"
+          if [ ! -s "$DEB" ]; then
+            echo "ERROR: DEB package missing or empty: $DEB"
+            exit 1
+          fi
+          if ! dpkg-deb --info "$DEB"; then
+            echo "ERROR: dpkg-deb --info failed for $DEB"
+            exit 1
+          fi
+          if ! DEB_CONTENTS=$(LC_ALL=C dpkg-deb --contents "$DEB"); then
+            echo "ERROR: dpkg-deb --contents failed for $DEB"
+            exit 1
+          fi
+          printf '%s\n' "$DEB_CONTENTS"
+          DEB_PATHS=$(printf '%s\n' "$DEB_CONTENTS" | awk '{
+            for (i = 1; i <= NF; i++) {
+              if ($i ~ /^\.\//) { print $i; break }
+            }
+          }')
+          if ! printf '%s\n' "$DEB_PATHS" | grep -Eq '^\./usr/lib/vst3/Pejvak_RVB\.vst3/?$'; then
+            echo "ERROR: DEB payload is missing VST3 bundle directory at /usr/lib/vst3/Pejvak_RVB.vst3/"
+            exit 1
+          fi
+          if ! printf '%s\n' "$DEB_PATHS" | grep -Fxq "./usr/lib/clap/Pejvak_RVB.clap"; then
+            echo "ERROR: DEB payload is missing CLAP plugin at /usr/lib/clap/Pejvak_RVB.clap"
+            exit 1
+          fi
+          if ! printf '%s\n' "$DEB_PATHS" | grep -Fxq "./usr/lib/vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so"; then
+            echo "ERROR: DEB payload is missing VST3 executable at /usr/lib/vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so"
+            exit 1
+          fi
+
+          DEB_CHECK_DIR=$(mktemp -d "$RUNNER_TEMP/pejvak-deb.XXXXXX")
+          if ! dpkg-deb -x "$DEB" "$DEB_CHECK_DIR"; then
+            echo "ERROR: failed to extract DEB for payload validation"
+            rm -rf "$DEB_CHECK_DIR"
+            exit 1
+          fi
+          VST3_EXTRACTED="$DEB_CHECK_DIR/usr/lib/vst3/Pejvak_RVB.vst3"
+          VST3_EXE_EXTRACTED="$VST3_EXTRACTED/Contents/x86_64-linux/Pejvak_RVB.so"
+          CLAP_EXTRACTED="$DEB_CHECK_DIR/usr/lib/clap/Pejvak_RVB.clap"
+          if [ ! -d "$VST3_EXTRACTED" ]; then
+            echo "ERROR: extracted DEB is missing VST3 bundle directory at /usr/lib/vst3/Pejvak_RVB.vst3/"
+            rm -rf "$DEB_CHECK_DIR"
+            exit 1
+          fi
+          if [ ! -f "$VST3_EXE_EXTRACTED" ] || [ ! -s "$VST3_EXE_EXTRACTED" ]; then
+            echo "ERROR: extracted DEB VST3 executable is missing or empty at /usr/lib/vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so"
+            rm -rf "$DEB_CHECK_DIR"
+            exit 1
+          fi
+          if [ ! -f "$CLAP_EXTRACTED" ] || [ ! -s "$CLAP_EXTRACTED" ]; then
+            echo "ERROR: extracted DEB CLAP plugin is missing or empty at /usr/lib/clap/Pejvak_RVB.clap"
+            rm -rf "$DEB_CHECK_DIR"
+            exit 1
+          fi
+          rm -rf "$DEB_CHECK_DIR"
+          echo "DEB contents verified: VST3 and CLAP present, non-empty at expected installation paths."
+          ls -lh "$DEB"
 
       - name: Create Portable tar.gz
         run: |
@@ -605,7 +1201,50 @@ jobs:
           cd portable
           tar -czvf ../PEJVAK-RVB-linux-x64.tar.gz *
           cd ..
-          ls -lh PEJVAK-RVB-linux-x64.tar.gz
+          TAR="PEJVAK-RVB-linux-x64.tar.gz"
+          ls -lh "$TAR"
+          for f in PEJVAK-RVB-linux-x64.deb "$TAR"; do
+            if [ ! -s "$f" ]; then
+              echo "ERROR: expected Linux artifact missing or empty: $f"
+              exit 1
+            fi
+          done
+
+          if ! tar -tzf "$TAR" >/dev/null; then
+            echo "ERROR: Linux portable tar.gz failed integrity test"
+            exit 1
+          fi
+          TAR_ENTRIES=$(tar -tzf "$TAR")
+          printf '%s\n' "$TAR_ENTRIES"
+          if ! printf '%s\n' "$TAR_ENTRIES" | grep -Fq "Pejvak_RVB.vst3/"; then
+            echo "ERROR: Linux portable archive is missing VST3 bundle"
+            exit 1
+          fi
+          if ! printf '%s\n' "$TAR_ENTRIES" | grep -Fxq "Pejvak_RVB.clap"; then
+            echo "ERROR: Linux portable archive is missing CLAP plugin"
+            exit 1
+          fi
+          if ! printf '%s\n' "$TAR_ENTRIES" | grep -Fxq "README.txt"; then
+            echo "ERROR: Linux portable archive is missing README.txt"
+            exit 1
+          fi
+          if ! printf '%s\n' "$TAR_ENTRIES" | grep -Fxq "Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so"; then
+            echo "ERROR: Linux portable archive is missing VST3 executable"
+            exit 1
+          fi
+          TAR_CHECK_DIR=$(mktemp -d "$RUNNER_TEMP/pejvak-linux-tar.XXXXXX")
+          tar -xzf "$TAR" -C "$TAR_CHECK_DIR"
+          for required in \
+            "Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so" \
+            "Pejvak_RVB.clap" \
+            "README.txt"; do
+            if [ ! -s "$TAR_CHECK_DIR/$required" ]; then
+              echo "ERROR: Linux portable archive extracted file missing or empty: $required"
+              exit 1
+            fi
+          done
+          rm -rf "$TAR_CHECK_DIR"
+          echo "Linux portable tar.gz integrity and contents verified."
 
       - uses: actions/upload-artifact@v5
         with:
@@ -619,8 +1258,11 @@ jobs:
   # ==========================================================================
   release:
     name: Create GitHub Release
-    needs: [test, build-windows, build-macos, build-linux]
+    needs: [test, test-windows, build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -634,9 +1276,45 @@ jobs:
       - name: Collect release assets
         run: |
           mkdir -p release-assets
-          find artifacts -type f \( \
-              -name "*.exe" -o -name "*.pkg" -o -name "*.deb" -o -name "*.tar.gz" -o -name "*.zip" \
-            \) -exec cp {} release-assets/ \;
+
+          expected=(
+            "PEJVAK-RVB-windows-x64-setup.exe"
+            "PEJVAK-RVB-windows-x64-portable.zip"
+            "PEJVAK-RVB-macos-universal.pkg"
+            "PEJVAK-RVB-macos-universal-portable.zip"
+            "PEJVAK-RVB-linux-x64.deb"
+            "PEJVAK-RVB-linux-x64.tar.gz"
+          )
+
+          # Count each expected filename across all downloaded artifacts before
+          # copying anything. This prevents duplicate artifact names from
+          # silently overwriting each other.
+          declare -A SOURCES
+          for name in "${expected[@]}"; do
+            matches=()
+            while IFS= read -r path; do
+              if [ -n "$path" ]; then
+                matches+=("$path")
+              fi
+            done < <(find artifacts -type f -name "$name" | sort)
+            count=${#matches[@]}
+            echo "$name: $count occurrence(s)"
+            if [ "$count" -eq 0 ]; then
+              echo "ERROR: required release artifact is missing: $name"
+              exit 1
+            fi
+            if [ "$count" -gt 1 ]; then
+              echo "ERROR: duplicate release artifact name '$name' found $count times:"
+              printf '  %s\n' "${matches[@]}"
+              exit 1
+            fi
+            SOURCES["$name"]="${matches[0]}"
+          done
+
+          # All six checks passed: only now copy the files.
+          for name in "${expected[@]}"; do
+            cp -- "${SOURCES[$name]}" "release-assets/$name"
+          done
 
           if [ -f CHANGELOG.md ]; then
             cp CHANGELOG.md release-assets/CHANGELOG.md
@@ -645,14 +1323,38 @@ jobs:
           echo "=== Assets to upload ==="
           ls -lh release-assets/
 
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ ! -s "release-assets/$f" ]; then
+              echo "ERROR: expected release asset missing or empty: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All expected release assets present."
+
       - name: Extract release notes from CHANGELOG.md
         run: |
           V="${GITHUB_REF_NAME#v}"
           if [ -f CHANGELOG.md ]; then
-            awk -v ver="## [$V]" '
-              index($0, ver) > 0 { found=1 }
-              found && /^## \[/ && index($0, ver) == 0 { exit }
-              found { print }
+            awk -v version="$V" '
+              BEGIN { found = 0; heading = "## [" version "]" }
+              {
+                if (!found) {
+                  if (substr($0, 1, length(heading)) == heading) {
+                    rest = substr($0, length(heading) + 1)
+                    if (rest == "" || rest ~ /^[[:space:]]/ || substr(rest, 1, 1) == "(") {
+                      found = 1
+                      print
+                    }
+                  }
+                  next
+                }
+                if ($0 ~ /^## \[/) { exit }
+                print
+              }
             ' CHANGELOG.md > release-notes.md
             if [ ! -s release-notes.md ]; then
               { echo "## What's Changed in $GITHUB_REF_NAME"
@@ -664,17 +1366,43 @@ jobs:
               git log --pretty=format:"* %s (%h)" -20
             } > release-notes.md
           fi
+          if [ ! -s release-notes.md ]; then
+            echo "ERROR: release notes generation produced an empty file"
+            exit 1
+          fi
           cat release-notes.md
 
       - name: Create release with gh CLI
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release delete "${{ github.ref_name }}" --yes
+          # Validate the release tag before using it in shell/CLI arguments.
+          if [ -z "${RELEASE_TAG:-}" ]; then
+            echo "ERROR: RELEASE_TAG is empty" >&2
+            exit 1
+          fi
+          case "$RELEASE_TAG" in
+            v*) ;;
+            *)
+              echo "ERROR: RELEASE_TAG must start with 'v': $RELEASE_TAG" >&2
+              exit 1
+              ;;
+          esac
+          if ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+            echo "ERROR: RELEASE_TAG is not a valid Git tag ref: $RELEASE_TAG" >&2
+            exit 1
           fi
 
-          gh release create "${{ github.ref_name }}" \
-            --title "PEJVAK RVB ${{ github.ref_name }}" \
+          # Never delete an existing release automatically: a rerun must not
+          # destroy downloaded assets, notes or metadata. Fail loudly instead
+          # and let a maintainer decide explicitly.
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "ERROR: GitHub release $RELEASE_TAG already exists; refusing to overwrite it automatically." >&2
+            exit 1
+          fi
+
+          gh release create "$RELEASE_TAG" \
+            --title "PEJVAK RVB $RELEASE_TAG" \
             --notes-file release-notes.md \
             release-assets/*

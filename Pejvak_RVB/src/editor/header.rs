@@ -5,7 +5,8 @@ use super::widgets::*;
 use super::*;
 use crate::PejvakRvbParams;
 use egui::{self, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use nice_plug::prelude::{Param, ParamSetter};
+use super::ParamSetter;
+use nice_plug::prelude::Param;
 use std::f32::consts::PI;
 
 pub const UI_SCALE_PRESETS: &[(u32, &str)] = &[
@@ -333,6 +334,9 @@ pub fn engine_switch_header(
         })
         .collect();
 
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+    let any_pressed = ui.input(|i| i.pointer.any_pressed());
+
     let mut hovered = [false, false];
     let mut clicked: Option<bool> = None;
     for (i, seg_rect) in seg_rects.iter().enumerate() {
@@ -341,7 +345,11 @@ pub fn engine_switch_header(
             egui::Id::unique(("engine_switch_header_hit", labels[i])),
             Sense::click(),
         );
-        if resp.clicked() {
+        // Press-only: `resp.clicked()` arrives one frame later and would
+        // send the same absolute parameter change a second time.
+        if any_pressed && press_origin.is_some_and(|p| seg_rect.contains(p)) {
+            #[cfg(feature = "diag-log")]
+            crate::diag::log(&format!("ENGINE_CLICK seg={i} target_ffdn={}", i == 1));
             clicked = Some(i == 1);
         }
         hovered[i] = resp.hovered();
@@ -832,12 +840,48 @@ pub fn menu_button(ui: &mut Ui, t: &Theme, scale: f32, p: &std::sync::Arc<Pejvak
             m.data.insert_temp(open_id, false);
             m.data.insert_temp(size_open_id, false);
         });
-        let target_w = (WINDOW_W as f32 * pct as f32 / 100.0).round().max(200.0);
-        let target_h = (WINDOW_H as f32 * pct as f32 / 100.0).round().max(120.0);
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                target_w, target_h,
-            )));
+
+        let (target_w, target_h) = scaled_window_size(pct, ui.ctx().pixels_per_point());
+        let target = (target_w, target_h);
+
+        // Pin the only valid window size to the new target. `resize_hint()`
+        // reports it as min == max, so every edge/corner drag is clamped back
+        // to it: only the menu can change the size. `fixed_size` stays put
+        // afterwards -- it never follows the live window size, which is what
+        // made hosts chase a moving target and hang.
+        let generation = super::begin_resize_request(p, target);
+
+        // Expose `can_resize = true` for a couple of seconds so hosts that
+        // gate `resizeView()` on that flag accept the request. It flips back
+        // to false afterwards, removing every resize handle from the window.
+        // The timeout runs on a worker thread and only expires the resize
+        // state while its generation is still the latest one, so rapid
+        // successive Size-menu clicks cannot be cancelled by an older timer.
+        {
+            let params = p.clone();
+            let _ = std::thread::Builder::new()
+                .name("pejvak-resize-timeout".to_string())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                    let _ = super::expire_resize_request(&params, generation, target);
+                });
+        }
+
+        // Resize our own window on the GUI thread first. This is the smooth
+        // path: egui applies it after the current frame, without any
+        // cross-thread SetWindowPos. It also covers hosts without callbacks.
+        super::request_local_resize(ui.ctx(), target_w, target_h);
+
+        // Then ask the host to resize the plugin frame. VST3 forwards this to
+        // `IPlugFrame::resizeView()`; the Windows parent-window fallback in
+        // `request_host_resize` covers hosts that ignore it (FL's CLAP).
+        let queued = super::request_host_resize(p, target_w, target_h);
+        #[cfg(feature = "diag-log")]
+        crate::diag::log(&format!(
+            "RESIZE_MENU pct={pct} target={target_w}x{target_h} queued={queued}"
+        ));
+        #[cfg(not(feature = "diag-log"))]
+        let _ = queued;
     }
 
     let in_popup_or_submenu =
@@ -853,19 +897,22 @@ pub fn menu_button(ui: &mut Ui, t: &Theme, scale: f32, p: &std::sync::Arc<Pejvak
         }
     }
     if set_default_clicked {
-        let screen = ui.ctx().viewport_rect();
-        let w = screen.width().round().max(200.0) as u32;
-        let h = screen.height().round().max(120.0) as u32;
-        if let Ok(mut size) = p.editor_size.lock() {
-            *size = (w, h);
-        }
-        
+        // `editor_size` already tracks the real window size in physical
+        // pixels (updated from `PejvakEguiApp::resized`), so persist that
+        // instead of egui's logical viewport rect -- the two differ on
+        // HiDPI displays and the mismatch confused FL Studio.
+        let (w, h) = p
+            .editor_size
+            .lock()
+            .map(|s| *s)
+            .unwrap_or((WINDOW_W, WINDOW_H));
+
         // Save globally so it persists across DAW restarts without requiring project save.
         if let Some(dir) = super::xml::user_presets_dir() {
             let path = dir.join("window_size.cfg");
-            let _ = std::fs::write(path, format!("{}x{}", w, h));
+            let _ = super::xml::save_preset_atomic(&path, &format!("{}x{}", w, h));
         }
-        
+
         ui.memory_mut(|m| { m.data.insert_temp(open_id, false); m.data.insert_temp(size_open_id, false); });
     }
 }
@@ -987,7 +1034,7 @@ pub fn header_tabs(
     clicked
 }
 
-pub fn header_toggle_group<P: Param>(
+pub fn header_toggle_group<P: Param<Plain = bool>>(
     ui: &mut Ui,
     t: &Theme,
     items: &[(&str, &P, Color32)],
@@ -1025,6 +1072,14 @@ pub fn header_toggle_group<P: Param>(
         })
         .collect();
 
+    // Some embedded hosts (notably Cubase) do not always deliver egui's
+    // widget hit-test correctly, so `Response::clicked()` can stay false
+    // forever on these small custom segments. Also accept a direct pointer
+    // press inside the segment. `any_pressed()` is edge-triggered, so this
+    // cannot double-toggle.
+    let press_origin = ui.input(|i| i.pointer.press_origin());
+    let any_pressed = ui.input(|i| i.pointer.any_pressed());
+
     let mut hovered: Vec<bool> = vec![false; items.len()];
     let mut on_state: Vec<bool> = vec![false; items.len()];
     for (i, (label, param, _)) in items.iter().enumerate() {
@@ -1035,10 +1090,29 @@ pub fn header_toggle_group<P: Param>(
             Sense::click(),
         );
         hovered[i] = resp.hovered();
-        if resp.clicked() {
+        // IMPORTANT: do NOT also react to `resp.clicked()` here. That fires
+        // one frame LATER (on mouse release) and would toggle a second time,
+        // cancelling the first toggle -- the button would look dead.
+        let direct_click = any_pressed && press_origin.is_some_and(|p| seg_rects[i].contains(p));
+        if direct_click {
+            #[cfg(feature = "diag-log")]
+            crate::diag::log(&format!(
+                "TOGGLE_CLICK name={} resp={} direct={} old={}",
+                param.name(),
+                resp.clicked(),
+                direct_click,
+                on_state[i]
+            ));
             setter.begin_set_parameter(*param);
-            setter.set_parameter_normalized(*param, if on_state[i] { 0.0 } else { 1.0 });
+            // Use the typed setter, not `set_parameter_normalized`: some
+            // hosts expect the canonical normalized value produced by
+            // `Param::preview_normalized`.
+            setter.set_parameter(*param, !on_state[i]);
             setter.end_set_parameter(*param);
+            // Optimistic visual update: do not wait for the host to echo the
+            // parameter back. Some hosts never update
+            // `unmodulated_normalized_value()` in the same frame.
+            on_state[i] = !on_state[i];
         }
         let _ = hover_tip(
             resp,
@@ -1067,7 +1141,7 @@ pub fn header_toggle_group<P: Param>(
     }
 
     let bg_mul = if is_light { 0.55 } else { 0.22 };
-    for (i, (label, param, accent)) in items.iter().enumerate() {
+    for (i, (label, _param, accent)) in items.iter().enumerate() {
         let seg_rect = seg_rects[i];
         let on = on_state[i];
         let is_bypass_on = *label == "Bypass" && on;
@@ -1088,11 +1162,11 @@ pub fn header_toggle_group<P: Param>(
         } else {
             *accent
         };
-        let anim = ui.ctx().animate_bool_with_time(
-            egui::Id::unique(("header_toggle_group_anim", param.name())),
-            on,
-            0.28,
-        );
+        // Paint directly from the parameter value. The old eased animation
+        // was driven by `animate_bool_with_time`, whose state is sometimes
+        // not advanced by embedded hosts -- the button then never appeared
+        // to change even though the parameter had changed.
+        let anim = if on { 1.0 } else { 0.0 };
 
         if anim > 0.01 {
             painter.rect_filled(
@@ -1110,15 +1184,6 @@ pub fn header_toggle_group<P: Param>(
         );
     }
 
-    let any_animating = items.iter().any(|(_, param, _)| {
-        let a = ui.ctx().animate_bool_with_time(
-            egui::Id::unique(("header_toggle_group_anim", param.name())),
-            param.unmodulated_normalized_value() > 0.5,
-            0.28,
-        );
-        a > 0.001 && a < 0.999
-    });
-    if any_animating {
-        ui.ctx().request_repaint();
-    }
+    // No eased animation here any more; direct painting needs no extra
+    // repaint scheduling beyond the menu's own periodic repaint.
 }

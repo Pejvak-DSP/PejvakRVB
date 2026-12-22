@@ -1543,14 +1543,14 @@ impl SingleNetwork {
         // differs from the delay jitter used in `recompute_delays`.
         let mut state = self.seed ^ 0xCAFE_BABE_DEAD_BEEF;
         let mut sum_sq = 0.0_f64;
-        for i in 0..n {
+        for gain in self.density_gains.iter_mut().take(n) {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             let u = ((state >> 11) as f64) / ((1u64 << 53) as f64);
             let delta = (u - 0.5) * 2.0; // -1 .. +1
             let g = 1.0 + spread * delta * 0.9;
-            self.density_gains[i] = g;
+            *gain = g;
             sum_sq += g * g;
         }
 
@@ -1559,16 +1559,16 @@ impl SingleNetwork {
         // every gain is already 1.0, so `norm == 1.0` exactly.
         if n > 0 && sum_sq > 0.0 {
             let norm = (n as f64 / sum_sq).sqrt();
-            for i in 0..n {
-                self.density_gains[i] *= norm;
+            for gain in self.density_gains.iter_mut().take(n) {
+                *gain *= norm;
             }
         }
 
         // Reset unused slots to 1.0 so that if the active count later
         // grows in a way that skips this recompute, the gains stay
         // neutral.
-        for i in n..MAX_LINES {
-            self.density_gains[i] = 1.0;
+        for gain in self.density_gains.iter_mut().skip(n).take(MAX_LINES - n) {
+            *gain = 1.0;
         }
     }
 }

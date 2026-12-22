@@ -294,8 +294,8 @@ impl TextureLayer for Scatter {
                 sum_r = 0.0;
                 self.fb_l = 0.0;
                 self.fb_r = 0.0;
-                for g in 0..MAX_GRAINS {
-                    self.grains[g].active = false;
+                for grain in self.grains.iter_mut().take(MAX_GRAINS) {
+                    grain.active = false;
                 }
             }
 
@@ -336,8 +336,8 @@ impl TextureLayer for Scatter {
         self.write = 0;
         self.fb_l = 0.0;
         self.fb_r = 0.0;
-        for g in 0..MAX_GRAINS {
-            self.grains[g] = Grain::INACTIVE;
+        for grain in self.grains.iter_mut().take(MAX_GRAINS) {
+            *grain = Grain::INACTIVE;
         }
         self.reset_spawn_timer();
     }
@@ -351,8 +351,8 @@ impl TextureLayer for Scatter {
             self.buf_len = new_len;
             self.write = 0;
         }
-        for g in 0..MAX_GRAINS {
-            self.grains[g] = Grain::INACTIVE;
+        for grain in self.grains.iter_mut().take(MAX_GRAINS) {
+            *grain = Grain::INACTIVE;
         }
         self.reset_spawn_timer();
         self.mix_smooth_coeff = 1.0 - (-1.0 / (0.020 * samplerate)).exp();

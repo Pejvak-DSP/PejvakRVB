@@ -952,8 +952,26 @@ impl ReverbController {
 
     /// Processes one stereo block in place. Input/output are `f32` (the host
     /// buffer type); conversion to `f64` happens at this boundary.
+    ///
+    /// Contract: at most [`BUFFER_SIZE`] samples are processed. If a caller
+    /// passes a longer slice, the DSP runs on the first [`BUFFER_SIZE`]
+    /// samples and the remaining tail is filled with silence, so uninitialized
+    /// or stale scratch memory is never passed through as output.
     pub fn process_block_inplace(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len()).min(BUFFER_SIZE);
+
+        // A host may hand us a block larger than our fixed internal
+        // BUFFER_SIZE (FL Studio's buffer-length setting can exceed 4096
+        // samples). Everything past `n` is NOT written by the DSP below, so
+        // if the host reused that scratch memory we would pass its stale
+        // contents straight through -- heard as bursts of white noise.
+        // Always clear the unprocessed tail.
+        if left.len() > n {
+            left[n..].fill(0.0);
+        }
+        if right.len() > n {
+            right[n..].fill(0.0);
+        }
 
         match self.engine {
             ReverbEngine::CloudSeed => self.process_cloudseed_inplace(left, right, n),

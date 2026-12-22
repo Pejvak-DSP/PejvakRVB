@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Pejvak_RVB"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "egui",
  "fdn_reverb_core",
@@ -175,8 +175,6 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 [[package]]
 name = "baseview"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d74c34d835411d7fcc30896cd37d28f0f6f11415ac116898546c6e019762a7d"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -829,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "fdn_reverb_core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "wide",
 ]

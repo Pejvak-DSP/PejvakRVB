@@ -486,8 +486,8 @@ impl Illusion {
         self.out_smooth_l = 0.0;
         self.out_smooth_r = 0.0;
         self.spark_smoothed = 0.0;
-        for g in 0..MAX_GRAINS {
-            self.grains[g] = Grain::INACTIVE;
+        for grain in self.grains.iter_mut().take(MAX_GRAINS) {
+            *grain = Grain::INACTIVE;
         }
     }
 
@@ -506,8 +506,8 @@ impl Illusion {
         let smooth_hz = 10_000.0_f64.min(sr * 0.45);
         self.out_smooth_coeff = 1.0 - (-TAU * smooth_hz / sr).exp();
         self.spark_smooth_coeff = 1.0 - (-1.0 / (0.020 * sr)).exp();
-        for g in 0..MAX_GRAINS {
-            self.grains[g] = Grain::INACTIVE;
+        for grain in self.grains.iter_mut().take(MAX_GRAINS) {
+            *grain = Grain::INACTIVE;
         }
         self.update_rate();
         self.update_tone();

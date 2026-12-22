@@ -22,7 +22,21 @@ pub struct DelayLine {
     low_pass: Lp1,
     temp_buffer: Vec<f64>,
     mixed_buffer: Vec<f64>,
+    /// Circular feedback buffer. The C++ original reads
+    /// `filterOutputBuffer[i]` from the *previous* `Process()` call and writes
+    /// it back at the same index. That makes the feedback loop
+    /// `block_size + line_delay` samples long, so a host that changes the
+    /// block size (FL Studio's "variable sized buffers") changes the reverb
+    /// tail and injects stale samples -- heard as static/white noise. This is
+    /// a known bug in the original CloudSeed (issue #12; the author confirmed
+    /// the coupling is accidental). Using a ring with a running write cursor
+    /// and reading the value from one full revolution earlier makes the
+    /// feedback period a constant `buffer_size` samples, independent of how
+    /// the host partitions the stream. For a host that already uses a fixed
+    /// `buffer_size` block this is bit-identical to the original.
     filter_output_buffer: Vec<f64>,
+    /// Running write position inside `filter_output_buffer` (modulo its len).
+    filter_write_pos: usize,
     buffer_size: usize,
     feedback: f64,
     samplerate: f64,
@@ -63,6 +77,7 @@ impl DelayLine {
             temp_buffer: vec![0.0; buffer_size],
             mixed_buffer: vec![0.0; buffer_size],
             filter_output_buffer: vec![0.0; buffer_size],
+            filter_write_pos: 0,
             buffer_size,
             feedback: 0.0,
             samplerate: sr,
@@ -179,16 +194,20 @@ impl DelayLine {
     pub fn process(&mut self, input: &[f64]) {
         let n = input.len().min(self.buffer_size);
 
-        // Feedback: input + previous block's final (post-EQ) output * feedback gain.
-        // The `iter_mut()/zip()` form replaces the manual `for i in 0..n`
-        // index loop; the arithmetic is bit-identical and it satisfies
-        // clippy::needless_range_loop.
+        // Feedback: input + the post-EQ output from exactly one full ring
+        // revolution earlier, times the feedback gain. The write cursor is
+        // advanced by however many samples the host handed us, so the
+        // feedback period is always `filter_output_buffer.len()` samples no
+        // matter how the stream is partitioned. The C++ original indexed by
+        // the block-local `i` instead, which tied the reverb tail to the
+        // host's block size -- the cause of the white-noise bug in FL Studio.
         let fb = self.feedback;
-        for (dst, (&inp, &prev)) in self.mixed_buffer[..n]
-            .iter_mut()
-            .zip(input[..n].iter().zip(self.filter_output_buffer[..n].iter()))
-        {
-            *dst = inp + prev * fb;
+        let ring_len = self.filter_output_buffer.len();
+        debug_assert!(n <= ring_len);
+        let w = self.filter_write_pos % ring_len;
+        for (i, &sample) in input.iter().take(n).enumerate() {
+            let prev = self.filter_output_buffer[(w + i) % ring_len];
+            self.mixed_buffer[i] = sample + prev * fb;
         }
 
         if self.late_stage_tap {
@@ -247,7 +266,13 @@ impl DelayLine {
             self.temp_buffer[..copy_len].copy_from_slice(&dly_out[..copy_len]);
         }
 
-        self.filter_output_buffer[..n].copy_from_slice(&self.temp_buffer[..n]);
+        // Write this block's post-EQ outputs into the ring at the running
+        // cursor, then advance it. The same slot will be read again one full
+        // revolution later, giving a constant feedback delay.
+        for i in 0..n {
+            self.filter_output_buffer[(w + i) % ring_len] = self.temp_buffer[i];
+        }
+        self.filter_write_pos = (w + n) % ring_len;
     }
 
     pub fn clear_diffuser_buffer(&mut self) {
@@ -262,5 +287,6 @@ impl DelayLine {
         self.low_pass.reset();
         self.temp_buffer.fill(0.0);
         self.filter_output_buffer.fill(0.0);
+        self.filter_write_pos = 0;
     }
 }

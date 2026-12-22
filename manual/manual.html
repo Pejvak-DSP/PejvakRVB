@@ -438,7 +438,7 @@ mark.hit.current {
   <div class="brand">
     <img src="logo.png" alt="PEJVAK DSP" class="brand-logo">
     PEJVAK RVB
-    <small>User Manual · v1.2.0</small>
+    <small>User Manual · v1.2.1</small>
   </div>
   <nav id="toc">
     <a href="#intro">1. Introduction</a>
@@ -493,7 +493,7 @@ mark.hit.current {
 
 <header class="top">
   <h1>PEJVAK RVB</h1>
-  <div class="meta">Hybrid Algorithmic Reverb · Version 1.2.0 · GPL-3.0-or-later</div>
+  <div class="meta">Hybrid Algorithmic Reverb · Version 1.2.1 · GPL-3.0-or-later</div>
   <div class="toolbar">
     <div class="search-wrap">
       <input id="search" type="text" placeholder="Search the manual…" autocomplete="off"
@@ -1298,13 +1298,13 @@ you see rendering glitches, try launching the DAW with XWayland:</p>
 <div class="diagram">GDK_BACKEND=x11 your-daw</div>
 
 <h3>Text is too small / too large</h3>
-<p>Open the ☰ menu, pick <strong>Size</strong>, and choose a preset from 70 % to 300 % (the range now includes 250 % and 300 % for high-DPI displays). You can also drag the bottom-right corner of the plugin window to resize it freely; the aspect ratio is locked to 1100:570 so the layout never breaks. Use <em>Set as default size</em> at the bottom of the Size submenu to save your preferred dimensions for all future instances.</p>
+<p>Open the ☰ menu, pick <strong>Size</strong>, and choose a preset from 70 % to 300 % (250 % and 300 % are available for high-DPI displays). The window size can only be changed from this menu: dragging an edge or corner is clamped back to the size you last chose, so the layout never breaks. Use <em>Set as default size</em> at the bottom of the Size submenu to save your preferred dimensions for all future instances.</p>
 
 <h3>Tooltips get in the way</h3>
 <p>Open the ☰ menu and toggle <strong>Show pop-ups</strong> off. All hover tooltips will be suppressed until you toggle it back on.</p>
 
 <h3>Window opens at the wrong size</h3>
-<p>If you have resized the plugin and want it to remember that size globally (across every DAW and every project), open <strong>☰ → Size → Set as default size</strong>. This writes a small <code>window_size.cfg</code> file to the plugin's user folder. The plugin reads it on startup and opens at exactly that size, without needing to save the host project first.</p>
+<p>If you have changed the plugin size and want it to remember that size globally (across every DAW and every project), open <strong>☰ → Size → Set as default size</strong>. This writes a small <code>window_size.cfg</code> file to the plugin's user folder. The plugin reads it on startup and opens at exactly that size, without needing to save the host project first.</p>
 
 <h3>Windows SmartScreen warns about the installer</h3>
 <p>Click <strong>More info → Run anyway</strong>. The installer is not yet Authenticode-signed, so SmartScreen shows a warning the first time you run it. This is expected; the SHA-256 verification in the built-in updater guarantees integrity even without code signing.</p>

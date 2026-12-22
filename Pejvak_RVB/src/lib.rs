@@ -44,6 +44,9 @@ mod manual;
 #[cfg(feature = "gui-egui")]
 pub mod updater;
 
+#[cfg(feature = "diag-log")]
+pub mod diag;
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -2064,8 +2067,6 @@ pub struct PejvakRvbParams {
     pub reset_requested: Arc<AtomicBool>,
 
     #[cfg(feature = "gui-egui")]
-    pub editor_state: Arc<nice_plug_egui::EguiEditorState>,
-    #[cfg(feature = "gui-egui")]
     #[persist = "is_light_theme"]
     pub is_light_theme: Arc<AtomicBool>,
 
@@ -2080,25 +2081,87 @@ pub struct PejvakRvbParams {
     #[cfg(feature = "gui-egui")]
     pub plugin_active: Arc<AtomicBool>,
 
-    /// Persisted editor window size (width, height).
+    /// Persisted editor window size (width, height), in physical pixels.
     #[cfg(feature = "gui-egui")]
     #[persist = "editor_size"]
     pub editor_size: Arc<std::sync::Mutex<(u32, u32)>>,
+
+    /// Per-instance state for the Save/Load preset dialog. This must not be
+    /// process-global: a DAW hosts several plugin instances in one process,
+    /// and a shared slot would route one instance's chosen path to another.
+    #[cfg(feature = "gui-egui")]
+    pub preset_dialog: Arc<std::sync::Mutex<editor::xml::PresetDialogState>>,
+
+    /// The host's editor callbacks, installed by `PejvakEditor::spawn`.
+    ///
+    /// The Size menu needs this to ask the host to resize the plugin *frame*.
+    /// `ViewportCommand::InnerSize` only resizes our own child window, which
+    /// is why the frame never changed in FL Studio.
+    #[cfg(feature = "gui-egui")]
+    pub host_callbacks:
+        Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<editor::HostCallbacksHandle>>>>>,
+
+    /// 1 = CLAP, 2 = VST3, 0 = unknown. Set in `NiceEguiApp::build()`.
+    /// CLAP hosts require `gui.request_resize` on their GUI thread, VST3's
+    /// wrapper marshals it from a worker; the resize path branches on this.
+    #[cfg(feature = "gui-egui")]
+    pub plugin_api: Arc<std::sync::atomic::AtomicU8>,
+
+    /// UI scale chosen in the Size menu, in percent. The UI is scaled inside
+    /// the frame the host gave us, so this works in every DAW and format
+    /// without ever asking the host to resize its window.
+    #[cfg(feature = "gui-egui")]
+    #[persist = "ui_scale_pct"]
+    pub ui_scale_pct: Arc<std::sync::atomic::AtomicU32>,
+
+    /// Size requested by the Size menu, pending the host applying it. Kept as
+    /// the only valid size in `resize_hint()` so the host cannot resize the
+    /// window by dragging an edge or corner.
+    #[cfg(feature = "gui-egui")]
+    pub pending_size: Arc<std::sync::Mutex<Option<(u32, u32)>>>,
+
+    /// The only window size the host may use. Set from the persisted size when
+    /// the editor opens and updated *only* by the Size menu. `resize_hint()`
+    /// reports it as min == max, so hosts clamp edge/corner drags back to it.
+    /// It deliberately does not follow `editor_size` (which changes on every
+    /// host resize) -- following it made the host chase a moving target and
+    /// hang.
+    #[cfg(feature = "gui-egui")]
+    pub fixed_size: Arc<std::sync::Mutex<Option<(u32, u32)>>>,
+
+    /// True only for a moment after the Size menu asks for a new size.
+    /// `resize_hint()` reports `can_resize` = this flag, so the host draws no
+    /// resize handles on the window's edges while the plugin is idle.
+    #[cfg(feature = "gui-egui")]
+    pub resize_active: Arc<std::sync::atomic::AtomicBool>,
+
+    /// Monotonic token for Size-menu resize requests. A timeout thread only
+    /// clears `resize_active` / `pending_size` while its token is still the
+    /// current one, so an older timeout can never cancel a newer request.
+    #[cfg(feature = "gui-egui")]
+    pub resize_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for PejvakRvbParams {
     fn default() -> Self {
         #[cfg(feature = "gui-egui")]
         let editor_size = {
-            // Read the global default size from the config file.
-            let mut size = (editor::WINDOW_W, editor::WINDOW_H);
+            // Read the global default size from the config file. Without one,
+            // start from the DPI-aware physical default so HiDPI first runs are
+            // the same visual size as 1x runs.
+            let mut size = editor::default_window_size();
             if let Some(dir) = editor::xml::user_presets_dir() {
                 let path = dir.join("window_size.cfg");
                 if let Ok(content) = std::fs::read_to_string(path) {
                     let parts: Vec<&str> = content.split('x').collect();
                     if parts.len() == 2 {
                         if let (Ok(w), Ok(h)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
-                            size = (w, h);
+                            // Guard against a corrupted or hand-edited config:
+                            // an absurd size makes hosts misbehave.
+                            size = (
+                                w.clamp(550, 7680),
+                                h.clamp(285, 4320),
+                            );
                         }
                     }
                 }
@@ -2129,14 +2192,6 @@ impl Default for PejvakRvbParams {
             #[cfg(feature = "gui-egui")]
             reset_requested: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "gui-egui")]
-            editor_state: nice_plug_egui::EguiEditorState::from_size(
-                nice_plug::editor::dpi::Size::Logical(nice_plug::editor::dpi::LogicalSize::new(
-                    editor::WINDOW_W as f64,
-                    editor::WINDOW_H as f64,
-                )),
-                1.0,
-            ),
-            #[cfg(feature = "gui-egui")]
             is_light_theme: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "gui-egui")]
             show_popups: Arc::new(AtomicBool::new(true)),
@@ -2146,6 +2201,24 @@ impl Default for PejvakRvbParams {
             plugin_active: Arc::new(AtomicBool::new(true)),
             #[cfg(feature = "gui-egui")]
             editor_size: Arc::new(std::sync::Mutex::new(editor_size)),
+            #[cfg(feature = "gui-egui")]
+            preset_dialog: Arc::new(std::sync::Mutex::new(
+                editor::xml::PresetDialogState::default(),
+            )),
+            #[cfg(feature = "gui-egui")]
+            host_callbacks: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "gui-egui")]
+            plugin_api: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            #[cfg(feature = "gui-egui")]
+            ui_scale_pct: Arc::new(std::sync::atomic::AtomicU32::new(100)),
+            #[cfg(feature = "gui-egui")]
+            pending_size: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "gui-egui")]
+            fixed_size: Arc::new(std::sync::Mutex::new(Some(editor_size))),
+            #[cfg(feature = "gui-egui")]
+            resize_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "gui-egui")]
+            resize_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }
@@ -2285,6 +2358,8 @@ pub struct PejvakRvbPlugin {
 
 impl Default for PejvakRvbPlugin {
     fn default() -> Self {
+        #[cfg(feature = "diag-log")]
+        crate::diag::init_marker();
         Self {
             params: Arc::new(PejvakRvbParams::default()),
             engine: None,
@@ -2349,6 +2424,12 @@ impl Plugin for PejvakRvbPlugin {
         _context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate;
+        #[cfg(feature = "diag-log")]
+        crate::diag::log(&format!(
+            "ACTIVATE sr={} buffer_size={}",
+            buffer_config.sample_rate,
+            fdn_reverb_core::cloudseed::BUFFER_SIZE
+        ));
         self.idle = TailIdle::new();
         // A fresh engine is a clean slate: re-arm the panic safety net.
         self.panic_strikes = 0;
@@ -2422,6 +2503,8 @@ impl Plugin for PejvakRvbPlugin {
         match result {
             Ok(status) => status,
             Err(_) => {
+                #[cfg(feature = "diag-log")]
+                crate::diag::log(&format!("PANIC strike={}", self.panic_strikes + 1));
                 self.panic_strikes += 1;
                 // First strike: wipe every DSP buffer and force a clean
                 // re-push of all parameters, then keep running — a
@@ -2479,9 +2562,46 @@ impl PejvakRvbPlugin {
             ctrl.clear_buffers();
             self.last_pushed = [f64::NAN; PARAM_COUNT];
             self.last_tex = [f64::NAN; TEX_COUNT];
+            self.last_order_packed = u64::MAX;
             self.last_illusion = [f64::NAN; 8];
             self.last_ffdn = [f64::NAN; 32];
             self.idle = TailIdle::new();
+        }
+
+        // ---- Engine selection ---------------------------------------------
+        // Do this BEFORE the Smart Idle early-return. A host that is stopped
+        // (or feeding silence) never reaches the DSP body, so a change of
+        // `use_ffdn` made from the UI would otherwise be ignored until audio
+        // arrives — which looks exactly like "the FFDN button does nothing".
+        let use_ffdn = self.params.ffdn.use_ffdn.value();
+        let engine_target = if use_ffdn {
+            ReverbEngine::Ffdn
+        } else {
+            ReverbEngine::CloudSeed
+        };
+        let engine_val = if use_ffdn { 1.0 } else { 0.0 };
+        if engine_val != self.last_ffdn[0] {
+            #[cfg(feature = "diag-log")]
+            crate::diag::log(&format!(
+                "ENGINE_SWITCH -> {:?} (param={})",
+                engine_target, use_ffdn
+            ));
+            ctrl.set_engine(engine_target);
+            self.last_ffdn[0] = engine_val;
+        }
+
+        #[cfg(feature = "diag-log")]
+        if crate::diag::every(2000) {
+            crate::diag::log(&format!(
+                "PROC sr={} engine={:?} use_ffdn={} bypass={} freeze={} interp={} sleeping={}",
+                self.sample_rate,
+                ctrl.engine(),
+                use_ffdn,
+                self.params.global.bypass.value(),
+                self.params.global.freeze.value(),
+                self.params.switches.interpolation.value(),
+                self.idle.sleeping
+            ));
         }
 
         // ---- Texture chain order ----------------------------------------
@@ -2505,11 +2625,30 @@ impl PejvakRvbPlugin {
         }
 
         let mut in_peak = 0.0f32;
+        let mut non_finite = false;
         for ch in buffer.as_slice_immutable() {
             for s in ch.iter() {
+                if !s.is_finite() {
+                    non_finite = true;
+                    continue;
+                }
                 let a = s.abs();
                 if a > in_peak {
                     in_peak = a;
+                }
+            }
+        }
+        // Some hosts leave uninitialised or non-finite samples in the input
+        // buffer. NaN/Inf would poison every delay line in the CloudSeed
+        // feedback network and come out as a burst of white noise.
+        if non_finite {
+            #[cfg(feature = "diag-log")]
+            crate::diag::log(&format!("NON_FINITE_INPUT peak={in_peak}"));
+            for ch in buffer.as_slice() {
+                for s in ch.iter_mut() {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
                 }
             }
         }
@@ -2812,19 +2951,6 @@ impl PejvakRvbPlugin {
             }
         }
 
-        // ---- FFDN engine -------------------------------------------------
-        let use_ffdn = self.params.ffdn.use_ffdn.value();
-        let engine_target = if use_ffdn {
-            ReverbEngine::Ffdn
-        } else {
-            ReverbEngine::CloudSeed
-        };
-        let engine_val = if use_ffdn { 1.0 } else { 0.0 };
-        if engine_val != self.last_ffdn[0] {
-            ctrl.set_engine(engine_target);
-            self.last_ffdn[0] = engine_val;
-        }
-
         // ---- Card master enables -----------------------------------------
         // When a card is off, we push neutral values for its parameters
         // so the DSP behaves as if the card didn't exist. The user's
@@ -3117,6 +3243,13 @@ impl PejvakRvbPlugin {
             match (channels.next(), channels.next()) {
                 (Some(left), Some(right)) => {
                     total_samples = total_samples.saturating_add(left.len());
+                    #[cfg(feature = "diag-log")]
+                    {
+                        let raw = left.len();
+                        if raw > 4096 && crate::diag::every(100) {
+                            crate::diag::log(&format!("BLOCK_OVERSIZE len={raw}"));
+                        }
+                    }
                     ctrl.process_block_inplace(left, right);
                 }
                 (Some(left), None) => {
