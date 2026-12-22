@@ -1443,6 +1443,7 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             "artifacts/macos/PEJVAK-RVB-macos-universal.pkg" \
             "artifacts/macos/PEJVAK-RVB-macos-universal-portable.zip" \
-            --clobber
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"
 
           echo "macOS assets uploaded to $RELEASE_TAG."
