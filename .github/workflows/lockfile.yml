@@ -12,6 +12,7 @@ on:
       - 'Cargo.lock'
       - 'Pejvak_RVB/Cargo.toml'
       - 'fdn_reverb_core/Cargo.toml'
+      - 'vendor/baseview/Cargo.toml'
       - '.github/workflows/lockfile.yml'
   workflow_dispatch:
 
