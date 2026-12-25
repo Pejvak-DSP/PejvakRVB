@@ -2,6 +2,7 @@
 name = "Pejvak_RVB"
 version = "1.2.1"
 edition = "2021"
+rust-version = "1.95"
 authors = ["Amin Yousefinejad"]
 description = "PEJVAK RVB – Hybrid Algorithmic Reverb VST3/CLAP"
 license = "GPL-3.0-or-later"
@@ -26,12 +27,16 @@ rfd = { version = "0.17.2", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
 fdn_reverb_core = { path = "../fdn_reverb_core" }
 ureq = { version = "3.3.0", optional = true, default-features = false, features = ["rustls", "json"] }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 sha2 = { version = "0.11.1", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",

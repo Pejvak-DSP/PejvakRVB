@@ -1,0 +1,262 @@
+name: Lockfile
+
+# Regenerates the single workspace Cargo.lock on GitHub-hosted runners so
+# dependency changes can be produced and validated without running Cargo
+# locally. This workflow never commits or pushes anything. On success it
+# uploads the validated Cargo.lock as an artifact for human review. On failure
+# it uploads diagnostics only (never a Cargo.lock) under a distinct name.
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Pejvak_RVB/Cargo.toml'
+      - 'fdn_reverb_core/Cargo.toml'
+      - 'vendor/baseview/Cargo.toml'
+      - '.github/workflows/lockfile.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lockfile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lockfile:
+    name: Regenerate and validate Cargo.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Verify GitHub-hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "ERROR: dependency resolution must run on GitHub-hosted runners (got '${RUNNER_ENVIRONMENT:-unknown}')" >&2
+            exit 1
+          fi
+
+      # Actions are pinned to full upstream commit SHAs (release version in comment).
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install System Dependencies (needed for egui/baseview)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxcursor-dev libxcb-dri2-0-dev \
+            libxcb-icccm4-dev libx11-xcb-dev mesa-common-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libasound2-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Validate workspace layout before writing Cargo.lock
+        id: layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics
+          ROOT="$(git rev-parse --show-toplevel)"
+          echo "Repository root: ${ROOT}"
+
+          echo "Tracked Cargo manifests:"
+          git ls-files '*Cargo.toml' | tee diagnostics/tracked-manifests.txt
+
+          echo "Tracked lockfiles:"
+          git ls-files '*Cargo.lock' | tee diagnostics/tracked-lockfiles.txt
+          mapfile -t tracked_locks < diagnostics/tracked-lockfiles.txt
+          if [ "${#tracked_locks[@]}" -ne 1 ] || [ "${tracked_locks[0]}" != "Cargo.lock" ]; then
+            echo "ERROR: expected exactly one tracked workspace lockfile at Cargo.lock" >&2
+            exit 1
+          fi
+
+          mapfile -t disk_locks < <(find . -name Cargo.lock -not -path './.git/*' -not -path './target/*' | sort)
+          if [ "${#disk_locks[@]}" -ne 1 ] || [ "${disk_locks[0]}" != "./Cargo.lock" ]; then
+            echo "ERROR: expected exactly one Cargo.lock on disk at ./Cargo.lock; found:" >&2
+            printf '  %s\n' "${disk_locks[@]}" >&2
+            exit 1
+          fi
+
+          if ! grep -Eq '^\[workspace\]' Cargo.toml; then
+            echo "ERROR: root Cargo.toml is not a workspace manifest" >&2
+            exit 1
+          fi
+
+          cargo metadata --format-version 1 --no-deps > diagnostics/metadata.json
+          python3 - diagnostics/metadata.json "$ROOT" <<'PY' | tee diagnostics/manifests.txt
+          import json
+          import os
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              meta = json.load(f)
+
+          expected_root = os.path.realpath(sys.argv[2])
+          workspace_root = os.path.realpath(meta.get("workspace_root", ""))
+          if workspace_root != expected_root:
+              print("ERROR: cargo workspace_root", workspace_root, "!= repository root", expected_root, file=sys.stderr)
+              sys.exit(1)
+
+          EXPECTED_MEMBERS = {"Pejvak_RVB", "fdn_reverb_core"}
+
+          members = set(meta.get("workspace_members", []))
+          print("workspace_root:", workspace_root)
+          package_ids = {pkg.get("id") for pkg in meta.get("packages", [])}
+          member_ids_without_package = sorted(members - package_ids)
+          if member_ids_without_package:
+              print("ERROR: workspace_members ids without package metadata:", member_ids_without_package, file=sys.stderr)
+              sys.exit(1)
+          member_names = []
+          for pkg in sorted(meta.get("packages", []), key=lambda p: p.get("name", "")):
+              is_member = pkg.get("id") in members
+              kind = "workspace-member" if is_member else "outside-workspace"
+              print(pkg.get("name"), pkg.get("version"), "|", kind, "|", pkg.get("manifest_path"))
+              if is_member:
+                  member_names.append(pkg.get("name"))
+          duplicates = sorted({name for name in member_names if member_names.count(name) > 1})
+          if duplicates:
+              print("ERROR: duplicate workspace member package names:", duplicates, file=sys.stderr)
+              sys.exit(1)
+          actual_members = set(member_names)
+          missing = sorted(EXPECTED_MEMBERS - actual_members)
+          unexpected = sorted(actual_members - EXPECTED_MEMBERS)
+          if missing or unexpected:
+              print("ERROR: workspace membership mismatch", file=sys.stderr)
+              print("  expected:", sorted(EXPECTED_MEMBERS), file=sys.stderr)
+              print("  actual:  ", sorted(actual_members), file=sys.stderr)
+              print("  missing: ", missing, file=sys.stderr)
+              print("  unexpected:", unexpected, file=sys.stderr)
+              sys.exit(1)
+          print("workspace_members:", sorted(actual_members))
+          print("workspace_member_count:", len(member_names))
+          PY
+          rm -f diagnostics/metadata.json
+
+      # Non-locked on purpose: this is the only step allowed to write the
+      # workspace Cargo.lock so that manifest requirements (including the
+      # patched serde_json and url floors) resolve. Validation with --locked
+      # follows; the lockfile is uploaded only if every validation step succeeds.
+      - name: Generate workspace Cargo.lock
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets
+
+      - name: Record lockfile facts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostics
+          git rev-parse HEAD > diagnostics/commit.txt || true
+          echo "${GITHUB_REF:-}" > diagnostics/ref.txt
+          if [ -f Cargo.lock ]; then
+            sha256sum Cargo.lock > diagnostics/cargo-lock.sha256
+            git diff --stat -- Cargo.lock > diagnostics/cargo-lock.diffstat || true
+            git diff -- Cargo.lock > diagnostics/cargo-lock.diff || true
+          fi
+
+      - name: Validate tests with --locked
+        id: locked_tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p fdn_reverb_core --locked
+          cargo test -p Pejvak_RVB --locked
+
+      - name: Validate clippy with --locked
+        id: locked_clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Validate Cargo.lock with cargo metadata --locked
+        id: locked_metadata
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        env:
+          RESOLVE_OUTCOME: ${{ steps.resolve.outcome }}
+          LOCKED_TESTS_OUTCOME: ${{ steps.locked_tests.outcome }}
+          LOCKED_CLIPPY_OUTCOME: ${{ steps.locked_clippy.outcome }}
+          LOCKED_METADATA_OUTCOME: ${{ steps.locked_metadata.outcome }}
+        run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD 2>/dev/null || echo unavailable)"
+          if [ -f Cargo.lock ]; then
+            LOCK_SHA="$(sha256sum Cargo.lock | cut -d' ' -f1)"
+          else
+            LOCK_SHA="unavailable"
+          fi
+          if [ "${RESOLVE_OUTCOME}" = "success" ] && [ "${LOCKED_TESTS_OUTCOME}" = "success" ] && [ "${LOCKED_CLIPPY_OUTCOME}" = "success" ] && [ "${LOCKED_METADATA_OUTCOME}" = "success" ]; then
+            VALIDATED="PASSED"
+          else
+            VALIDATED="FAILED"
+          fi
+          {
+            echo "## Lockfile workflow report"
+            echo
+            echo "- Repository: \`${GITHUB_REPOSITORY}\`"
+            echo "- Commit: \`${COMMIT}\`"
+            echo "- Ref: \`${GITHUB_REF}\`"
+            echo "- Event: \`${GITHUB_EVENT_NAME}\`"
+            echo "- Run: \`${GITHUB_RUN_ID}\` (attempt \`${GITHUB_RUN_ATTEMPT}\`)"
+            echo "- Runner environment: \`${RUNNER_ENVIRONMENT:-unknown}\`"
+            echo "- Lockfile generated: \`Cargo.lock\` (sha256 \`${LOCK_SHA}\`)"
+            echo "- \`--locked\` validation: **${VALIDATED}**"
+            echo "  - \`cargo check\` (lockfile generation): ${RESOLVE_OUTCOME}"
+            echo "  - \`cargo test --locked\`: ${LOCKED_TESTS_OUTCOME}"
+            echo "  - \`cargo clippy --locked\`: ${LOCKED_CLIPPY_OUTCOME}"
+            echo "  - \`cargo metadata --locked\`: ${LOCKED_METADATA_OUTCOME}"
+            echo
+            echo "### Cargo.lock diffstat"
+            if [ -s diagnostics/cargo-lock.diffstat ]; then
+              printf '%s\n' '```'
+              cat diagnostics/cargo-lock.diffstat
+              printf '%s\n' '```'
+            else
+              echo "- (no lockfile diffstat available)"
+            fi
+            echo
+            echo "### Manifests and workspace members"
+            if [ -f diagnostics/manifests.txt ]; then
+              sed 's/^/- /' diagnostics/manifests.txt
+            else
+              echo "- (workspace metadata unavailable; see job logs)"
+            fi
+          } | tee diagnostics/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload validated Cargo.lock
+        if: success()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: cargo-lock-${{ github.sha }}-run-${{ github.run_id }}
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: lockfile-diagnostics-${{ github.sha }}-run-${{ github.run_id }}
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 14
