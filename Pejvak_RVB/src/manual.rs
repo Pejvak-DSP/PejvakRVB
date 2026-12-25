@@ -26,8 +26,9 @@
 //!    aggressively than `%APPDATA%` (roaming, OneDrive, network
 //!    shares).
 //!
-//! 4. **The shell call is `explorer.exe`**, a plain process spawn.
-//!    No COM, no STA, no `ShellExecuteW` deadlock.
+//! 4. **The shell call is `ShellExecuteW`**, the Win32 shell API. The
+//!    call runs on the worker thread, never on the UI thread, so any
+//!    blocking in the shell handler cannot stall the DAW's watchdog.
 //!
 //! If the worker thread ever hangs (AV blocks a spawn, browser is
 //! unresponsive, disk is full), **only the worker is stuck**. The UI

@@ -2,6 +2,7 @@
 name = "fdn_reverb_core"
 version = "1.2.1"
 edition = "2021"
+rust-version = "1.89"
 authors = ["Amin Yousefinejad"]
 description = "PEJVAK RVB – Pejvak DSP Core Engine"
 license = "GPL-3.0-or-later"

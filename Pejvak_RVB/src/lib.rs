@@ -41,7 +41,7 @@ pub mod presets;
 #[cfg(feature = "gui-egui")]
 mod manual;
 
-#[cfg(feature = "gui-egui")]
+#[cfg(feature = "updater")]
 pub mod updater;
 
 #[cfg(feature = "diag-log")]
