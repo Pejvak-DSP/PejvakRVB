@@ -58,6 +58,11 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Validate workspace layout before writing Cargo.lock
@@ -107,19 +112,38 @@ jobs:
               print("ERROR: cargo workspace_root", workspace_root, "!= repository root", expected_root, file=sys.stderr)
               sys.exit(1)
 
+          EXPECTED_MEMBERS = {"Pejvak_RVB", "fdn_reverb_core"}
+
           members = set(meta.get("workspace_members", []))
           print("workspace_root:", workspace_root)
-          member_count = 0
+          package_ids = {pkg.get("id") for pkg in meta.get("packages", [])}
+          member_ids_without_package = sorted(members - package_ids)
+          if member_ids_without_package:
+              print("ERROR: workspace_members ids without package metadata:", member_ids_without_package, file=sys.stderr)
+              sys.exit(1)
+          member_names = []
           for pkg in sorted(meta.get("packages", []), key=lambda p: p.get("name", "")):
               is_member = pkg.get("id") in members
               kind = "workspace-member" if is_member else "outside-workspace"
               print(pkg.get("name"), pkg.get("version"), "|", kind, "|", pkg.get("manifest_path"))
               if is_member:
-                  member_count += 1
-          if member_count == 0:
-              print("ERROR: no workspace members found", file=sys.stderr)
+                  member_names.append(pkg.get("name"))
+          duplicates = sorted({name for name in member_names if member_names.count(name) > 1})
+          if duplicates:
+              print("ERROR: duplicate workspace member package names:", duplicates, file=sys.stderr)
               sys.exit(1)
-          print("workspace_member_count:", member_count)
+          actual_members = set(member_names)
+          missing = sorted(EXPECTED_MEMBERS - actual_members)
+          unexpected = sorted(actual_members - EXPECTED_MEMBERS)
+          if missing or unexpected:
+              print("ERROR: workspace membership mismatch", file=sys.stderr)
+              print("  expected:", sorted(EXPECTED_MEMBERS), file=sys.stderr)
+              print("  actual:  ", sorted(actual_members), file=sys.stderr)
+              print("  missing: ", missing, file=sys.stderr)
+              print("  unexpected:", unexpected, file=sys.stderr)
+              sys.exit(1)
+          print("workspace_members:", sorted(actual_members))
+          print("workspace_member_count:", len(member_names))
           PY
           rm -f diagnostics/metadata.json
 
@@ -180,7 +204,7 @@ jobs:
           else
             LOCK_SHA="unavailable"
           fi
-          if [ "${LOCKED_TESTS_OUTCOME}" = "success" ] && [ "${LOCKED_CLIPPY_OUTCOME}" = "success" ] && [ "${LOCKED_METADATA_OUTCOME}" = "success" ]; then
+          if [ "${RESOLVE_OUTCOME}" = "success" ] && [ "${LOCKED_TESTS_OUTCOME}" = "success" ] && [ "${LOCKED_CLIPPY_OUTCOME}" = "success" ] && [ "${LOCKED_METADATA_OUTCOME}" = "success" ]; then
             VALIDATED="PASSED"
           else
             VALIDATED="FAILED"

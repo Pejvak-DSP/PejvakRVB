@@ -32,6 +32,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify tag matches Cargo.toml version
@@ -70,6 +75,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Run plugin tests
@@ -90,6 +100,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@v2
 
@@ -428,6 +443,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
 
       - uses: Swatinem/rust-cache@v2
 
@@ -914,6 +934,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
+
+      - name: Report Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
 
       - name: Install System Dependencies
         run: |
