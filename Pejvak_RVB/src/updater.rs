@@ -76,6 +76,51 @@ fn http_agent() -> ureq::Agent {
 }
 
 // ============================================================================
+fn create_private_update_dir() -> Result<PathBuf, String> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    const MAX_ATTEMPTS: usize = 32;
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let sequence =
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let candidate = std::env::temp_dir().join(format!(
+            "pejvak-rvb-update-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+
+        let mut builder = std::fs::DirBuilder::new();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "create private update directory: {error}"
+                ));
+            }
+        }
+    }
+
+    Err("Could not allocate a unique update directory.".to_string())
+}
 // Update phase (shared with the UI)
 // ============================================================================
 
@@ -308,9 +353,12 @@ fn is_newer(remote: &str, current: &str) -> bool {
 
 /// Blocking. Call from a background thread.
 ///
-/// Downloads the detached Minisign2 signature, then streams the installer
-/// to `%TEMP%/pejvak-rvb-updates/<name>` while verifying both the pinned-key
-/// signature and its SHA-256 digest. Failed verification removes the file.
+/// Downloads the detached signature, then streams the installer into a
+/// newly created per-download directory under the OS temporary directory.
+/// On Unix, directory and file creation request modes 0700 and 0600
+/// respectively (subject to umask). The installer file is created
+/// exclusively so an existing path is never truncated. Failed verification
+/// removes the partial file and its temporary directory.
 ///
 /// # Errors
 ///
@@ -397,12 +445,27 @@ pub fn download_installer(
         .call()
         .map_err(|e| format!("Installer download HTTP error: {e}"))?;
 
-    let dir = std::env::temp_dir().join("pejvak-rvb-updates");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-
+    let dir = create_private_update_dir()?;
     let path = dir.join(asset_name);
-    let mut file = std::fs::File::create(&path)
-        .map_err(|e| format!("create installer file: {e}"))?;
+
+    let mut file_options = std::fs::OpenOptions::new();
+    file_options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file_options.mode(0o600);
+    }
+
+    let mut file = match file_options.open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!(
+                "create installer file exclusively: {error}"
+            ));
+        }
+    };
 
     let mut reader = installer_response.into_body().into_reader();
     let mut hasher = sha2::Sha256::new();
@@ -428,11 +491,13 @@ pub fn download_installer(
 
     if let Err(error) = download_result {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
         return Err(error);
     }
 
     if let Err(error) = verifier.finalize() {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
         return Err(format!("Minisign2 signature verification failed: {error:?}"));
     }
 
@@ -444,6 +509,7 @@ pub fn download_installer(
 
     if actual_hex != expected_hex {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
         return Err(format!(
             "SHA-256 mismatch. Expected: {expected_hex}; got: {actual_hex}"
         ));
@@ -569,6 +635,43 @@ mod tests {
         // Trailing zero components are equivalent.
         assert!(!is_newer("1.0.0", "1"));
         assert!(!is_newer("1", "1.0.0"));
+    }
+
+    #[test]
+    fn private_update_directories_are_unique_and_restrictive() {
+        let first = create_private_update_dir()
+            .expect("first private directory");
+
+        let second = create_private_update_dir()
+            .expect("second private directory");
+
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for directory in [&first, &second] {
+                let mode = std::fs::metadata(directory)
+                    .expect("directory metadata")
+                    .permissions()
+                    .mode() & 0o777;
+
+                assert_eq!(
+                    mode & 0o077,
+                    0,
+                    "directory must not be accessible to group or others"
+                );
+            }
+        }
+
+        std::fs::remove_dir(&first)
+            .expect("remove first test directory");
+
+        std::fs::remove_dir(&second)
+            .expect("remove second test directory");
     }
 
     #[test]
