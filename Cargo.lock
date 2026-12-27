@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Pejvak_RVB"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "egui",
  "fdn_reverb_core",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "fdn_reverb_core"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "wide",
 ]

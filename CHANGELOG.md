@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Released]
 
+## [1.2.2] - 2026-12-27
+
+### Security
+
+- **Minisign2 updater verification** — installer downloads now require a detached `.minisig2` signature verified against the pinned SLH-DSA-SHA2-128s public key, alongside the GitHub SHA-256 digest.
+- **Hardened download handling** — updater downloads require HTTPS, reject missing or invalid signatures and digests, and remove incomplete files after verification failures.
+- **Private temporary storage** — each installer download uses an isolated temporary directory with restrictive permissions.
+
 ## [1.2.1] - 2026-12-22
 
 ### Added
