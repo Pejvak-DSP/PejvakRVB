@@ -42,3 +42,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse", # Added for SendInput
 ] }
+
+[dev-dependencies]
+minisign-verify = "=0.3.2"
