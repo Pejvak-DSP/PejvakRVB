@@ -432,6 +432,7 @@ fn draw_update_body(
             download_url,
             asset_name,
             digest,
+            signature_url,
         } => {
             ui.label(
                 egui::RichText::new(format!("Version v{version} is available"))
@@ -455,8 +456,8 @@ fn draw_update_body(
                 ui.add_space(6.0 * scale);
             }
             ui.horizontal(|ui| {
-                match (download_url, asset_name) {
-                    (Some(url), Some(name)) => {
+                match (download_url, asset_name, signature_url, digest) {
+                    (Some(url), Some(name), Some(signature), Some(digest)) => {
                         if ui
                             .add(egui::Button::new(
                                 egui::RichText::new("Download & Install").size(11.0 * scale),
@@ -467,7 +468,7 @@ fn draw_update_body(
                             ui.memory_mut(|m| {
                                 m.data.insert_temp(
                                     egui::Id::unique("pejvak_update_download_request"),
-                                    (version.clone(), url.clone(), name.clone(), digest.clone()),
+                                    (version.clone(), url.clone(), name.clone(), Some(digest.clone()), signature.clone()),
                                 )
                             });
                         }
@@ -475,7 +476,7 @@ fn draw_update_body(
                     _ => {
                         ui.label(
                             egui::RichText::new(
-                                "No installer found for this platform — use the releases page.",
+                                "No complete signed installer or SHA-256 digest found — use the releases page.",
                             )
                             .size(10.0 * scale)
                             .color(t.dim2),

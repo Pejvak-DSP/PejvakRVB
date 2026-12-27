@@ -883,18 +883,25 @@ impl NiceEguiApp for PejvakEguiApp {
 
         let want_download = ui.memory(|m| {
             m.data
-                .get_temp::<(String, String, String, Option<String>)>(egui::Id::unique(
+                .get_temp::<(String, String, String, Option<String>, String)>(egui::Id::unique(
                     "pejvak_update_download_request",
                 ))
         });
-        if let Some((version, url, name, digest)) = want_download {
+        if let Some((version, url, name, digest, signature_url)) = want_download {
             ui.memory_mut(|m| {
                 m.data
-                    .remove::<(String, String, String, Option<String>)>(egui::Id::unique(
+                    .remove::<(String, String, String, Option<String>, String)>(egui::Id::unique(
                         "pejvak_update_download_request",
                     ))
             });
-            self.start_update_download(ui.ctx().clone(), version, url, name, digest);
+            self.start_update_download(
+                ui.ctx().clone(),
+                version,
+                url,
+                name,
+                digest,
+                signature_url,
+            );
         }
 
         let manual_pending = ui.memory(|m| {
@@ -1461,6 +1468,7 @@ impl PejvakEguiApp {
         url: String,
         name: String,
         digest: Option<String>,
+        signature_url: String,
     ) {
         use std::sync::atomic::Ordering;
         if self.update_busy.swap(true, Ordering::SeqCst) {
@@ -1477,7 +1485,7 @@ impl PejvakEguiApp {
 
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::updater::download_installer(&url, &name, digest.as_deref())
+                crate::updater::download_installer(&url, &signature_url, &name, digest.as_deref())
             }))
             .unwrap_or_else(|_| {
                 Err("Download crashed unexpectedly. Please try again.".to_string())

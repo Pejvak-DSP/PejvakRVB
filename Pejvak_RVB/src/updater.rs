@@ -4,12 +4,10 @@
 //!
 //!   1. `check_now()` — hits the GitHub Releases API and compares the
 //!      remote tag against `CARGO_PKG_VERSION`.
-//!   2. If newer, returns `Available` with the installer URL, the
-//!      asset name, and the SHA-256 digest GitHub computed at upload
-//!      time.
-//!   3. `download_installer()` — downloads the asset, verifies the
-//!      SHA-256 hash **while streaming**, and refuses to keep a file
-//!      whose hash does not match.
+//!   2. If newer, returns `Available` with the installer URL, asset
+//!      name, GitHub SHA-256 digest, and companion Minisign2 signature URL.
+//!   3. `download_installer()` — verifies the pinned-key SLH-DSA
+//!      signature and SHA-256 digest while streaming the installer.
 //!   4. `launch_installer()` — opens the verified installer with the
 //!      OS default handler. The user runs it after closing the DAW.
 //!
@@ -20,11 +18,14 @@
 //!   (`https_only = false`) would silently allow a downgrade to
 //!   plaintext if the server or an intermediate proxy sent one.
 //!
-//! * **SHA-256 verification.** GitHub's Releases API returns an
-//!   immutable `digest` per asset, computed at upload time. We hash
-//!   the download while it streams and abort on mismatch. This
-//!   catches CDN corruption, mirror tampering, and DNS-level
-//!   redirection to a malicious host.
+//! * **SHA-256 verification.** GitHub's Releases API returns a
+//!   `digest` per asset. We hash the installer while it streams
+//!   and abort on mismatch.
+//!
+//! * **Pinned Minisign2 verification.** Each installer must have
+//!   an exact companion `<asset>.minisig2` file. Its signature is
+//!   verified against the public key bundled with this plugin.
+//!   The private signing key remains offline and is never used by CI.
 //!
 //! * **No digest → no install.** Releases that predate the `digest`
 //!   field (or GitHub Enterprise instances that have not backfilled
@@ -75,6 +76,51 @@ fn http_agent() -> ureq::Agent {
 }
 
 // ============================================================================
+fn create_private_update_dir() -> Result<PathBuf, String> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    const MAX_ATTEMPTS: usize = 32;
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let sequence =
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let candidate = std::env::temp_dir().join(format!(
+            "pejvak-rvb-update-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+
+        let mut builder = std::fs::DirBuilder::new();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "create private update directory: {error}"
+                ));
+            }
+        }
+    }
+
+    Err("Could not allocate a unique update directory.".to_string())
+}
 // Update phase (shared with the UI)
 // ============================================================================
 
@@ -91,6 +137,8 @@ pub enum UpdatePhase {
         /// Format: `"sha256:<64 lowercase hex>"`. Comes straight from
         /// GitHub's Releases API and is immutable for a given asset.
         digest: Option<String>,
+        /// URL of the detached Minisign2 signature asset.
+        signature_url: Option<String>,
     },
     Downloading {
         version: String,
@@ -119,6 +167,7 @@ type CheckResult = Result<
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     )>,
     String,
 >;
@@ -130,12 +179,13 @@ type CheckResult = Result<
 /// Blocking. Call from a background thread.
 pub fn check_now() -> UpdatePhase {
     match check_inner() {
-        Ok(Some((version, notes, url, name, digest))) => UpdatePhase::Available {
+        Ok(Some((version, notes, url, name, digest, signature_url))) => UpdatePhase::Available {
             version,
             notes,
             download_url: url,
             asset_name: name,
             digest,
+            signature_url,
         },
         Ok(None) => UpdatePhase::UpToDate,
         Err(e) => UpdatePhase::Error(e),
@@ -147,8 +197,8 @@ pub fn check_now() -> UpdatePhase {
 /// for any network or parse failure.
 ///
 /// The tuple layout is `(version, notes, download_url, asset_name,
-/// digest)` — the last three are `None` if no platform-matching
-/// asset was found in the release.
+/// digest, signature_url)`. Installer and signature URLs are only
+/// populated when the matching detached signature asset is present.
 fn check_inner() -> CheckResult {
     let url = format!(
         "https://api.github.com/repos/{}/{}/releases/latest",
@@ -199,18 +249,40 @@ fn check_inner() -> CheckResult {
         .get("assets")
         .and_then(|v| v.as_array())
         .and_then(|arr| {
-            let find = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String, Option<String>)> {
+            let find = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String, Option<String>, String)> {
                 arr.iter().find_map(|a| {
                     let name = a.get("name")?.as_str()?;
                     if !pred(&name.to_lowercase()) {
                         return None;
                     }
+
                     let url = a.get("browser_download_url")?.as_str()?.to_string();
+                    if !url.starts_with("https://") {
+                        return None;
+                    }
+
+                    let signature_name = format!("{name}.minisig2");
+                    let signature_url = arr.iter().find_map(|candidate| {
+                        let candidate_name = candidate.get("name")?.as_str()?;
+                        if candidate_name != signature_name {
+                            return None;
+                        }
+
+                        let candidate_url = candidate
+                            .get("browser_download_url")?
+                            .as_str()?;
+
+                        candidate_url
+                            .starts_with("https://")
+                            .then(|| candidate_url.to_string())
+                    })?;
+
                     let digest = a
                         .get("digest")
                         .and_then(|d| d.as_str())
                         .map(|s| s.to_string());
-                    Some((url, name.to_string(), digest))
+
+                    Some((url, name.to_string(), digest, signature_url))
                 })
             };
 
@@ -231,12 +303,19 @@ fn check_inner() -> CheckResult {
             }
         });
 
-    let (url, name, digest) = match asset {
-        Some((u, n, d)) => (Some(u), Some(n), d),
-        None => (None, None, None),
+    let (url, name, digest, signature_url) = match asset {
+        Some((u, n, d, s)) => (Some(u), Some(n), d, Some(s)),
+        None => (None, None, None, None),
     };
 
-    Ok(Some((remote_ver.to_string(), notes, url, name, digest)))
+    Ok(Some((
+        remote_ver.to_string(),
+        notes,
+        url,
+        name,
+        digest,
+        signature_url,
+    )))
 }
 
 /// Returns `true` if `remote` is a strictly newer semantic version
@@ -274,86 +353,170 @@ fn is_newer(remote: &str, current: &str) -> bool {
 
 /// Blocking. Call from a background thread.
 ///
-/// Streams the installer to `%TEMP%/pejvak-rvb-updates/<name>` while
-/// computing its SHA-256. On any mismatch (or missing digest) the
-/// partial file is deleted and an error is returned, so a corrupted
-/// or tampered download never reaches the install step.
+/// Downloads the detached signature, then streams the installer into a
+/// newly created per-download directory under the OS temporary directory.
+/// On Unix, directory and file creation request modes 0700 and 0600
+/// respectively (subject to umask). The installer file is created
+/// exclusively so an existing path is never truncated. Failed verification
+/// removes the partial file and its temporary directory.
 ///
 /// # Errors
 ///
-/// * `expected_digest` is `None` or malformed
-/// * The HTTP request fails, times out, or is redirected to HTTP
-/// * The downloaded bytes do not match the expected SHA-256
+/// * The SHA-256 digest is missing or malformed
+/// * Either URL is not HTTPS
+/// * The signature is missing, malformed, or does not verify
+/// * The HTTP request, download, or file write fails
+/// * The downloaded bytes do not match the expected SHA-256 digest
 pub fn download_installer(
     url: &str,
+    signature_url: &str,
     asset_name: &str,
     expected_digest: Option<&str>,
 ) -> Result<PathBuf, String> {
-    // Reject early — never trust the network for a missing digest.
+    use sha2::Digest;
+
+    const MAX_SIGNATURE_BYTES: u64 = 16 * 1024;
+    const PUBLIC_KEY_TEXT: &str =
+        include_str!("../../tests/fixtures/minisign2/public.key");
+
     let Some(expected) = expected_digest else {
-        return Err("No SHA-256 digest available for this release. \
-             Refusing to install without verification."
-            .to_string());
+        return Err("No SHA-256 digest available. Refusing to install.".to_string());
     };
 
     let expected_hex = expected
         .strip_prefix("sha256:")
         .unwrap_or(expected)
-        .to_lowercase();
+        .to_ascii_lowercase();
 
     if expected_hex.len() != 64 || !expected_hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("Malformed SHA-256 digest: {expected}"));
     }
 
-    let resp = http_agent()
+    if !url.starts_with("https://") || !signature_url.starts_with("https://") {
+        return Err("Installer and signature URLs must use HTTPS.".to_string());
+    }
+
+    let safe_name = !asset_name.is_empty()
+        && asset_name != "."
+        && asset_name != ".."
+        && asset_name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
+        });
+
+    if !safe_name {
+        return Err("Invalid installer asset filename.".to_string());
+    }
+
+    // Fetch and parse the detached signature before creating the installer file.
+    let signature_response = http_agent()
+        .get(signature_url)
+        .call()
+        .map_err(|e| format!("Signature download HTTP error: {e}"))?;
+
+    let mut signature_bytes = Vec::new();
+    let signature_reader = signature_response.into_body().into_reader();
+
+    signature_reader
+        .take(MAX_SIGNATURE_BYTES + 1)
+        .read_to_end(&mut signature_bytes)
+        .map_err(|e| format!("Signature read error: {e}"))?;
+
+    if signature_bytes.is_empty() || signature_bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+        return Err("Detached signature is empty or exceeds the size limit.".to_string());
+    }
+
+    let signature_text = std::str::from_utf8(&signature_bytes)
+        .map_err(|_| "Detached signature is not valid UTF-8.".to_string())?;
+
+    let public_key = minisign_verify::PublicKey::decode(PUBLIC_KEY_TEXT)
+        .map_err(|e| format!("Pinned public key is invalid: {e:?}"))?;
+
+    let signature = minisign_verify::Signature::decode(signature_text)
+        .map_err(|e| format!("Detached signature is invalid: {e:?}"))?;
+
+    let mut verifier = public_key
+        .verify_stream(&signature)
+        .map_err(|e| format!("Cannot initialize signature verifier: {e:?}"))?;
+
+    // Download the installer while feeding identical bytes to SHA-256
+    // and the pinned-key Minisign2 streaming verifier.
+    let installer_response = http_agent()
         .get(url)
         .call()
-        .map_err(|e| format!("HTTP error: {e}"))?;
+        .map_err(|e| format!("Installer download HTTP error: {e}"))?;
 
-    let dir = std::env::temp_dir().join("pejvak-rvb-updates");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    let dir = create_private_update_dir()?;
     let path = dir.join(asset_name);
 
-    let mut file = std::fs::File::create(&path).map_err(|e| format!("create: {e}"))?;
-    // use into_body().into_reader() to take ownership of the body
-    let mut reader = resp.into_body().into_reader();
+    let mut file_options = std::fs::OpenOptions::new();
+    file_options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file_options.mode(0o600);
+    }
+
+    let mut file = match file_options.open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!(
+                "create installer file exclusively: {error}"
+            ));
+        }
+    };
+
+    let mut reader = installer_response.into_body().into_reader();
     let mut hasher = sha2::Sha256::new();
     let mut buf = [0u8; 8192];
 
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            format!("read: {e}")
-        })?;
-        if n == 0 {
-            break;
+    let download_result = (|| -> Result<(), String> {
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+
+            file.write_all(&buf[..n]).map_err(|e| format!("write: {e}"))?;
+            hasher.update(&buf[..n]);
+            verifier.update(&buf[..n]);
         }
-        file.write_all(&buf[..n]).map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            format!("write: {e}")
-        })?;
-        use sha2::Digest;
-        hasher.update(&buf[..n]);
-    }
+
+        file.sync_all().map_err(|e| format!("sync: {e}"))?;
+        Ok(())
+    })();
+
     drop(file);
 
-    use sha2::Digest;
-    let hash_bytes = hasher.finalize();
-    let actual_hex: String = hash_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    if let Err(error) = download_result {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(error);
+    }
+
+    if let Err(error) = verifier.finalize() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(format!("Minisign2 signature verification failed: {error:?}"));
+    }
+
+    let actual_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
 
     if actual_hex != expected_hex {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
         return Err(format!(
-            "SHA-256 mismatch — download may be corrupted or tampered with.\n\
-             Expected: {}\n\
-             Got:      {}",
-            expected_hex, actual_hex
+            "SHA-256 mismatch. Expected: {expected_hex}; got: {actual_hex}"
         ));
     }
 
     Ok(path)
 }
-
 // ============================================================================
 // Launch (user-driven, last step)
 // ============================================================================
@@ -475,6 +638,43 @@ mod tests {
     }
 
     #[test]
+    fn private_update_directories_are_unique_and_restrictive() {
+        let first = create_private_update_dir()
+            .expect("first private directory");
+
+        let second = create_private_update_dir()
+            .expect("second private directory");
+
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for directory in [&first, &second] {
+                let mode = std::fs::metadata(directory)
+                    .expect("directory metadata")
+                    .permissions()
+                    .mode() & 0o777;
+
+                assert_eq!(
+                    mode & 0o077,
+                    0,
+                    "directory must not be accessible to group or others"
+                );
+            }
+        }
+
+        std::fs::remove_dir(&first)
+            .expect("remove first test directory");
+
+        std::fs::remove_dir(&second)
+            .expect("remove second test directory");
+    }
+
+    #[test]
     fn digest_prefix_parsing() {
         let d = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let stripped = d.strip_prefix("sha256:").unwrap_or(d);
@@ -484,13 +684,13 @@ mod tests {
 
     #[test]
     fn rejects_missing_digest() {
-        let err = download_installer("https://example.com/x", "x", None).unwrap_err();
+        let err = download_installer("https://example.com/x", "https://example.com/x.minisig2", "x", None).unwrap_err();
         assert!(err.contains("Refusing to install"));
     }
 
     #[test]
     fn rejects_malformed_digest() {
-        let err = download_installer("https://example.com/x", "x", Some("sha256:not-a-hash"))
+        let err = download_installer("https://example.com/x", "https://example.com/x.minisig2", "x", Some("sha256:not-a-hash"))
             .unwrap_err();
         assert!(err.contains("Malformed SHA-256"));
     }
