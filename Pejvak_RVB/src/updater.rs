@@ -366,7 +366,7 @@ pub fn download_installer(
         .map_err(|e| format!("Signature download HTTP error: {e}"))?;
 
     let mut signature_bytes = Vec::new();
-    let mut signature_reader = signature_response.into_body().into_reader();
+    let signature_reader = signature_response.into_body().into_reader();
 
     signature_reader
         .take(MAX_SIGNATURE_BYTES + 1)
