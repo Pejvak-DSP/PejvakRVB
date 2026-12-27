@@ -142,7 +142,9 @@ fn streaming_verification_succeeds() {
     let key = public_key();
     let sig = signature();
 
-    let mut verifier = key.verify_stream(&sig);
+    let mut verifier = key
+        .verify_stream(&sig)
+        .expect("stream verifier must initialize");
 
     for chunk in MESSAGE.chunks(7) {
         verifier.update(chunk);
