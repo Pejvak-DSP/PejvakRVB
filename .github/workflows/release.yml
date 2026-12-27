@@ -60,6 +60,9 @@ jobs:
       - name: Run plugin tests
         run: cargo test -p Pejvak_RVB --locked
 
+      - name: Run Minisign SLH-DSA verification tests
+        run: cargo test --locked -p Pejvak_RVB --test minisign2_verification
+
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
