@@ -265,6 +265,73 @@ All text input goes through `parse_parameter` or one of the `*_parser()` functio
 
 Never interpolate `${{ github.ref_name }}` or another untrusted GitHub expression directly into a workflow `run:` shell script. Pass tag values through a step `env:` variable (such as `RELEASE_TAG`), quote every expansion (`"$RELEASE_TAG"`), and validate the value before use (non-empty, expected prefix, and `git check-ref-format "refs/tags/$RELEASE_TAG"`). Use plain ASCII text in failure messages and fail closed before invoking `gh` or any other command.
 
+### Offline Minisign2 Signing
+
+A tagged release publishes these files plus `CHANGELOG.md`, and every binary requires an exact detached `<asset>.minisig2` sidecar:
+
+- `PEJVAK-RVB-windows-x64-setup.exe`
+- `PEJVAK-RVB-macos-universal.pkg`
+- `PEJVAK-RVB-linux-x64.deb`
+- `PEJVAK-RVB-linux-x64.tar.gz`
+- `CHANGELOG.md`
+
+The Minisign2 private key stays offline. Never commit it, put it in a workflow, or store it in GitHub secrets, and never create, copy, or fabricate `.minisig2` files in CI. The updater pins `tests/fixtures/minisign2/public.key` and requires each asset's exact companion signature; a missing or invalid sidecar fails closed.
+
+The `release` job publishes the release directly (not as a draft) as soon as the CI assets are uploaded. Consequence: until the maintainer uploads the four `.minisig2` sidecars, the updater rejects the new release with a missing-signature error. Sign and upload the sidecars immediately after CI completes. Switching to draft-first would keep releases hidden until a manual publish step and requires changing the release job and maintainer instructions together.
+
+After CI creates or updates the tag's release, a maintainer signs offline with Minisign 2.0.1:
+
+1. Download the four binaries from the release (replace `vX.Y.Z`):
+
+   ```bash
+   mkdir release-signing && cd release-signing
+   gh release download vX.Y.Z --repo Pejvak-DSP/PejvakRVB \
+     --pattern 'PEJVAK-RVB-windows-x64-setup.exe' \
+     --pattern 'PEJVAK-RVB-macos-universal.pkg' \
+     --pattern 'PEJVAK-RVB-linux-x64.deb' \
+     --pattern 'PEJVAK-RVB-linux-x64.tar.gz'
+   ```
+
+2. Sign each binary offline with the Minisign2 secret key (`-s` selects the key; SLH-DSA keys produce `.minisig2` files):
+
+   ```bash
+   for f in PEJVAK-RVB-windows-x64-setup.exe \
+            PEJVAK-RVB-macos-universal.pkg \
+            PEJVAK-RVB-linux-x64.deb \
+            PEJVAK-RVB-linux-x64.tar.gz; do
+     minisign -S -m "$f" -s /offline/path/to/minisign2.key -x "$f.minisig2"
+   done
+   ```
+
+3. Verify all four signatures against the pinned public key before uploading:
+
+   ```bash
+   PUBKEY=/path/to/PejvakRVB/tests/fixtures/minisign2/public.key
+   for f in PEJVAK-RVB-windows-x64-setup.exe \
+            PEJVAK-RVB-macos-universal.pkg \
+            PEJVAK-RVB-linux-x64.deb \
+            PEJVAK-RVB-linux-x64.tar.gz; do
+     minisign -Vm "$f" -p "$PUBKEY" -x "$f.minisig2"
+   done
+   ```
+
+4. Upload the four exact sidecars:
+
+   ```bash
+   gh release upload vX.Y.Z \
+     PEJVAK-RVB-windows-x64-setup.exe.minisig2 \
+     PEJVAK-RVB-macos-universal.pkg.minisig2 \
+     PEJVAK-RVB-linux-x64.deb.minisig2 \
+     PEJVAK-RVB-linux-x64.tar.gz.minisig2 \
+     --repo Pejvak-DSP/PejvakRVB
+   ```
+
+5. Verify the final release contains all four binaries, all four sidecars, and `CHANGELOG.md`:
+
+   ```bash
+   gh release view vX.Y.Z --repo Pejvak-DSP/PejvakRVB --json assets --jq '.assets[].name' | sort
+   ```
+
 ---
 
 ## Code Style
@@ -297,6 +364,7 @@ Never interpolate `${{ github.ref_name }}` or another untrusted GitHub expressio
 - [ ] `cargo test -p Pejvak_RVB` passes (all 38 tests).
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` produces no warnings.
 - [ ] If you touched `.github/workflows/release.yml`: YAML parses, changed shell/PowerShell snippets are syntax-checked, and tag/ref values are passed through env variables with validation instead of direct `${{ github.ref_name }}` shell interpolation.
+- [ ] For each tagged release: all four binaries plus `CHANGELOG.md` are published, and four verified `.minisig2` sidecars are uploaded offline.
 - [ ] If you touched any DSP code: an `*_is_bit_identical` test proves that the neutral/default value is unchanged.
 - [ ] If you touched the FFDN: `drive_one_keeps_network_stable` and `dynamics_keep_network_stable` still pass.
 - [ ] If you touched the CloudSeed delay lines: `fdn_reverb_core/tests/block_size_stability.rs` still passes (output must not depend on the host block size).

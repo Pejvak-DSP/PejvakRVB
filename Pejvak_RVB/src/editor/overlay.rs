@@ -6,6 +6,8 @@ use egui::{self, Color32, Rect, Sense, Stroke, Ui, Vec2};
 use std::sync::{Arc, Mutex};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../../manual/logo.png");
+const UPDATE_CONFIRM_PHASE_ID: &str = "pejvak_update_open_confirm_phase";
+const UPDATE_CONFIRM_CHECKED_ID: &str = "pejvak_update_open_confirm_checked";
 
 pub fn draw_plugin_disabled_overlay(ui: &mut Ui, t: &Theme, scale: f32) {
     let screen = ui.max_rect();
@@ -77,6 +79,8 @@ pub fn draw_modal_panel(
             m.data.remove::<ModalPanel>(modal_id);
             m.data.remove::<f64>(opened_at_id);
             m.data.remove::<f64>(closing_at_id);
+            m.data.remove::<String>(egui::Id::unique(UPDATE_CONFIRM_PHASE_ID));
+            m.data.remove::<bool>(egui::Id::unique(UPDATE_CONFIRM_CHECKED_ID));
         });
         return;
     }
@@ -370,6 +374,32 @@ fn draw_update_body(
         .unwrap_or(UpdatePhase::Idle);
     let busy = update_busy.load(std::sync::atomic::Ordering::Relaxed);
 
+    let confirm_phase_id = egui::Id::unique(UPDATE_CONFIRM_PHASE_ID);
+    let confirm_checked_id = egui::Id::unique(UPDATE_CONFIRM_CHECKED_ID);
+    let phase_key = match &phase {
+        UpdatePhase::Idle => "idle".to_string(),
+        UpdatePhase::Checking => "checking".to_string(),
+        UpdatePhase::UpToDate => "up_to_date".to_string(),
+        UpdatePhase::Available { version, .. } => format!("available:{version}"),
+        UpdatePhase::Downloading { version } => format!("downloading:{version}"),
+        UpdatePhase::Downloaded { version, path } => {
+            format!("downloaded:{version}:{}", path.display())
+        }
+        UpdatePhase::Error(e) => format!("error:{e}"),
+    };
+    // Confirmation is tied to one exact phase/asset and must never carry over.
+    if ui.memory(|m| {
+        m.data
+            .get_temp::<String>(confirm_phase_id)
+            .as_deref()
+            != Some(phase_key.as_str())
+    }) {
+        ui.memory_mut(|m| {
+            m.data.insert_temp(confirm_phase_id, phase_key);
+            m.data.insert_temp(confirm_checked_id, false);
+        });
+    }
+
     ui.vertical_centered(|ui| {
         ui.label(
             egui::RichText::new("PEJVAK   RVB")
@@ -504,10 +534,19 @@ fn draw_update_body(
             });
         }
         UpdatePhase::Downloaded { version, path } => {
+            let is_tar_gz = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".tar.gz"));
+
             ui.label(
-                egui::RichText::new(format!("v{version} is downloaded and ready"))
-                    .size(12.0 * scale)
-                    .color(t.accent),
+                egui::RichText::new(if is_tar_gz {
+                    format!("v{version} archive is downloaded")
+                } else {
+                    format!("v{version} is downloaded and ready")
+                })
+                .size(12.0 * scale)
+                .color(t.accent),
             );
             ui.add_space(6.0 * scale);
             ui.label(
@@ -516,12 +555,40 @@ fn draw_update_body(
                     .color(t.dim2),
             );
             ui.add_space(8.0 * scale);
-            ui.label(egui::RichText::new("Close your DAW before running the installer. The plugin file is locked while the DAW is open.").size(10.0 * scale).color(t.dim2));
+            if is_tar_gz {
+                ui.label(egui::RichText::new("This file is a .tar.gz archive, not an installer. Extract it and install manually:").size(10.0 * scale).color(body_col));
+                ui.add_space(4.0 * scale);
+                ui.label(egui::RichText::new("VST3: ~/.vst3/Pejvak_RVB.vst3/").size(10.0 * scale).color(body_col));
+                ui.label(egui::RichText::new("CLAP: ~/.clap/Pejvak_RVB.clap").size(10.0 * scale).color(body_col));
+                ui.label(egui::RichText::new("System-wide: /usr/lib/vst3/ and /usr/lib/clap/ (may require administrator privileges)").size(10.0 * scale).color(body_col));
+            } else {
+                ui.label(egui::RichText::new("Close your DAW before running the installer. The plugin file is locked while the DAW is open.").size(10.0 * scale).color(t.dim2));
+            }
             ui.add_space(8.0 * scale);
+            let mut confirmed = ui.memory(|m| {
+                m.data.get_temp::<bool>(confirm_checked_id).unwrap_or(false)
+            });
+            let confirm_label = if is_tar_gz {
+                "I understand I am choosing to open this downloaded .tar.gz archive."
+            } else {
+                "I understand I am choosing to open this downloaded installer."
+            };
+            ui.checkbox(
+                &mut confirmed,
+                egui::RichText::new(confirm_label)
+                    .size(10.0 * scale)
+                    .color(body_col),
+            );
+            ui.memory_mut(|m| m.data.insert_temp(confirm_checked_id, confirmed));
+            ui.add_space(8.0 * scale);
+            let button_label = if is_tar_gz { "Open Archive" } else { "Open Installer" };
             if ui
-                .add(egui::Button::new(
-                    egui::RichText::new("Open Installer").size(11.0 * scale),
-                ))
+                .add_enabled(
+                    confirmed,
+                    egui::Button::new(
+                        egui::RichText::new(button_label).size(11.0 * scale),
+                    ),
+                )
                 .clicked()
             {
                 if let Err(e) = crate::updater::launch_installer(&path) {

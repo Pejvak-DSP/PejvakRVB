@@ -110,7 +110,7 @@ A reverb is usually one of several plugins on a busy session, so PEJVAK RVB is b
 - 🎨 **Dark / Light theme** and a DPI-aware **Size** menu (70 % – 300 %). Only the menu changes the window size: hosts clamp every edge/corner drag back to the last chosen size.
 - ⌨️ **DAW Shortcut Forwarding:** Use DAW shortcuts (Space, Numpad, etc.) directly from the plugin window without focus loss.
 - 📖 **Bundled HTML Manual** with a sticky header, live search, and print-to-PDF support.
-- 🔄 **Check for Updates:** Built-in update checker with SHA-256 verified downloads.
+- 🔄 **Check for Updates:** Built-in update checker with Minisign2 and SHA-256 verified downloads.
 - 💾 **Full State Persistence:** Preset name, texture chain order, theme, global window size, and UI preferences all survive a host reload.
 - 🪶 **Low CPU footprint:** Smart Idle sleep when silent, a zero-allocation audio thread, SIMD hot loops, and a UI that idles at 10 repaints per second.
 - 🧹 **Clippy-clean, bit-identical DSP:** Every output-stage gain is per-sample smoothed, neutral settings are covered by `*_is_bit_identical` tests, and **86 tests** (48 DSP + 38 plugin) pass on every release.
@@ -137,8 +137,9 @@ When both the input and the output stay below **−100 dBFS** for **0.5 s**, the
 The **Check for Updates** menu option is designed to be safe by default:
 
 - **HTTPS-only** requests. ureq is configured with `https_only(true)`, so a malicious mirror cannot downgrade the connection to plaintext.
+- **Pinned Minisign2 verification.** Every download requires an exact companion `<asset>.minisig2` sidecar verified against the pinned SLH-DSA public key. A missing or invalid signature aborts the install.
 - **Streaming SHA-256 verification.** The installer is hashed as it downloads and compared against GitHub's immutable `digest` field. A mismatch aborts the install and deletes the partial file.
-- **Explicit user confirmation.** The plugin never runs a downloaded binary without the user clicking through a checkbox that says *"I understand this will run an installer downloaded from the internet."*
+- **Explicit user confirmation.** The updater requires explicit user confirmation before opening a downloaded installer or archive.
 
 ### Input Validation
 
@@ -176,7 +177,7 @@ The **Check for Updates** menu option is designed to be safe by default:
 
 ## 📦 Installation
 
-Download the installer for your platform from the [Releases](https://github.com/Pejvak-DSP/PejvakRVB/releases) page. Every release is tested on Linux (DSP + plugin tests + clippy) and Windows (plugin tests) and built automatically by GitHub Actions on every supported platform.
+Download the release asset for your platform from the [Releases](https://github.com/Pejvak-DSP/PejvakRVB/releases) page. Windows and macOS ship installers only; Linux ships a `.deb` package for Debian/Ubuntu and a `.tar.gz` archive for other distributions. Every release is tested on Linux (DSP + plugin tests + clippy) and Windows (plugin tests) and built automatically by GitHub Actions on every supported platform.
 
 ### 🪟 Windows
 
@@ -195,23 +196,28 @@ Download **`PEJVAK-RVB-macos-universal.pkg`** and double-click it. This is a sta
 1. Installs the VST3 and CLAP bundles into `/Library/Audio/Plug-Ins/VST3/` and `/Library/Audio/Plug-Ins/CLAP/` (system-wide; the installer prompts for an administrator password).
 2. Installs universal binaries that run natively on both Apple Silicon and Intel Macs.
 
-> **Note:** The plugin bundles are ad-hoc signed for free distribution and are **not notarized by Apple**; the `.pkg` is not Developer ID signed. On first launch macOS may show a Gatekeeper warning: open System Settings → Privacy & Security → **Open Anyway**, or remove the quarantine attribute from the installed bundles with `xattr -dr com.apple.quarantine`. For a per-user install without administrator rights, download the portable ZIP from the Releases page.
+> **Note:** The plugin bundles are ad-hoc signed for free distribution and are **not notarized by Apple**; the `.pkg` is not Developer ID signed. On first launch macOS may show a Gatekeeper warning: open System Settings → Privacy & Security → **Open Anyway**, or remove the quarantine attribute from the installed bundles with `xattr -dr com.apple.quarantine`.
 
 ### 🐧 Linux
 
-Download **`PEJVAK-RVB-linux-x64.tar.gz`** (portable) or **`PEJVAK-RVB-linux-x64.deb`** (Debian/Ubuntu package; install with `sudo apt install ./PEJVAK-RVB-linux-x64.deb`). For the portable archive, extract it and place the files as follows:
+**Debian / Ubuntu:** download **`PEJVAK-RVB-linux-x64.deb`** and install it with:
 
 ```bash
-# VST3
-mkdir -p ~/.vst3/Pejvak_RVB.vst3/Contents/x86_64-linux
-cp Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so ~/.vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/
+sudo apt install ./PEJVAK-RVB-linux-x64.deb
+```
 
-# CLAP
-mkdir -p ~/.clap
+**Other distributions (Fedora, Arch, etc.):** download **`PEJVAK-RVB-linux-x64.tar.gz`** and extract it manually:
+
+```bash
+tar -xzf PEJVAK-RVB-linux-x64.tar.gz
+mkdir -p ~/.vst3 ~/.clap
+cp -R Pejvak_RVB.vst3 ~/.vst3/
 cp Pejvak_RVB.clap ~/.clap/
 ```
 
-> **Note:** The Linux build is compiled against the current Ubuntu LTS toolchain. The `.deb` package declares its runtime dependencies automatically; the portable build expects the standard `libx11`, `libxcb`, `libgl1`, and `libasound2` packages to be installed (they almost always are on a desktop system).
+This places the plugins at `~/.vst3/Pejvak_RVB.vst3/` and `~/.clap/Pejvak_RVB.clap`. For a system-wide install (requires `sudo`), use `/usr/lib/vst3/Pejvak_RVB.vst3/` and `/usr/lib/clap/Pejvak_RVB.clap` instead, then rescan plugins in your DAW.
+
+> **Note:** The Linux build is compiled against the current Ubuntu LTS toolchain. The `.deb` package declares its runtime dependencies automatically; the `.tar.gz` archive expects the standard `libx11`, `libxcb`, `libgl1`, and `libasound2` packages to be installed (they almost always are on a desktop system).
 
 ### 🔄 Updating
 
@@ -219,8 +225,8 @@ Once installed, use the ☰ menu → **Check for updates** option inside the plu
 
 1. Query the GitHub Releases API and compare the remote tag against the installed version.
 2. Show the release notes for any newer version.
-3. Download the appropriate installer for your platform (with SHA-256 verification).
-4. Offer a button to run the installer once you have closed your DAW.
+3. Download the appropriate asset for your platform (with Minisign2 and SHA-256 verification). On Linux it prefers `.deb` and falls back to `.tar.gz` for non-Debian distributions.
+4. Offer a button to open the installer once you have closed your DAW. For the Linux `.tar.gz` fallback, the verified archive is saved for manual extraction as described under Linux above.
 
 ---
 
@@ -269,7 +275,7 @@ lipo -create \
   -output target/universal/release/libPejvak_RVB.dylib
 ```
 
-The full release pipeline (all three platforms, plus the Windows `.exe` and macOS `.pkg` installers) is defined in `.github/workflows/release.yml`.
+The full release pipeline (all three platforms, the Windows `.exe` and macOS `.pkg` installers, and the Linux `.deb` and `.tar.gz` packages) is defined in `.github/workflows/release.yml`. Each release binary requires a detached `.minisig2` signature signed offline by the maintainer.
 
 ---
 
