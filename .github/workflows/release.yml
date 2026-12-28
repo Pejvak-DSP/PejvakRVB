@@ -537,7 +537,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
@@ -781,7 +781,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
