@@ -514,6 +514,8 @@ jobs:
           cp -R "$BUNDLE_DIR/Pejvak_RVB.clap" payload/Library/Audio/Plug-Ins/CLAP/
 
       - name: Build component PKG
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
@@ -765,8 +767,18 @@ jobs:
           find target/bundled -maxdepth 4 -type f | sort
 
       - name: Create DEB package
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "ERROR: invalid package version: $VERSION"
+            exit 1
+          fi
           mkdir -p deb/DEBIAN deb/usr/lib/vst3 deb/usr/lib/clap
           cp -R "target/bundled/Pejvak_RVB.vst3" deb/usr/lib/vst3/
           cp -R "target/bundled/Pejvak_RVB.clap" deb/usr/lib/clap/
