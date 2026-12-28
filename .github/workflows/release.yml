@@ -89,12 +89,12 @@ jobs:
         run: cargo test -p Pejvak_RVB --locked
 
   # ==========================================================================
-  # Windows Build & Installer + Portable
+  # Windows Build & Installer
   # ==========================================================================
   build-windows:
     name: Build Windows
     needs: [test, test-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -180,7 +180,7 @@ jobs:
           AppPublisherURL={#PublisherURL}
           AppSupportURL={#SupportURL}
           AppUpdatesURL={#UpdateURL}
-          DefaultDirName={commoncf}
+          DefaultDirName={autopf}\Pejvak DSP\PEJVAK RVB
           DefaultGroupName={#AppName}
           DisableProgramGroupPage=yes
           LicenseFile=LICENSE
@@ -246,8 +246,19 @@ jobs:
         shell: pwsh
         env:
           APP_VERSION_RAW: ${{ github.ref_name }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          $env:APP_VERSION = $env:APP_VERSION_RAW.TrimStart('v')
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            $cargoToml = Get-Content -Raw -LiteralPath "Pejvak_RVB\Cargo.toml"
+            $versionMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+            if (-not $versionMatch.Success) {
+              Write-Error "Could not read package version from Pejvak_RVB\Cargo.toml"
+              exit 1
+            }
+            $env:APP_VERSION = $versionMatch.Groups[1].Value
+          } else {
+            $env:APP_VERSION = $env:APP_VERSION_RAW.TrimStart('v')
+          }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $iscc = (Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
@@ -285,6 +296,7 @@ jobs:
 
           $iss = Get-Content -Raw -LiteralPath "installer.iss"
           $requiredEntries = @(
+            'DefaultDirName={autopf}\Pejvak DSP\PEJVAK RVB',
             'Source: "target\bundled\Pejvak_RVB.vst3\*"; DestDir: "{commoncf}\VST3\Pejvak_RVB.vst3"',
             'Source: "target\bundled\Pejvak_RVB.clap"; DestDir: "{commoncf}\CLAP"'
           )
@@ -316,129 +328,20 @@ jobs:
           Get-FileHash -Algorithm SHA256 -LiteralPath $exe
           Get-Item -LiteralPath $exe | Select-Object Name, Length
 
-      - name: Create Portable ZIP
-        shell: pwsh
-        run: |
-          # Portable version: everything a user needs to drop the plugin
-          # into a system plugin folder without an installer. This is
-          # what users want when they don't have admin rights, or when
-          # they want to test the plugin side by side with another
-          # version.
-          $portable_dir = "portable"
-          New-Item -ItemType Directory -Force -Path $portable_dir | Out-Null
-
-          Copy-Item -Recurse "target\bundled\Pejvak_RVB.vst3" "$portable_dir\Pejvak_RVB.vst3"
-          Copy-Item -Recurse "target\bundled\Pejvak_RVB.clap" "$portable_dir\Pejvak_RVB.clap"
-
-          $readme = @"
-          PEJVAK RVB — Windows Portable
-          =============================
-
-          This is the portable version of the PEJVAK RVB plugin.
-          No installer, no registry changes, no uninstaller.
-
-          MANUAL INSTALLATION
-          -------------------
-          1. Create the plugin folders if they do not exist:
-
-               C:\Program Files\Common Files\VST3\
-               C:\Program Files\Common Files\CLAP\
-
-             (You will need administrator rights for these.)
-
-          2. Copy the entire Pejvak_RVB.vst3 FOLDER to:
-
-               C:\Program Files\Common Files\VST3\
-
-             The final structure MUST be:
-
-               C:\Program Files\Common Files\VST3\Pejvak_RVB.vst3\Contents\x86_64-win\Pejvak_RVB.vst3
-
-             The top-level folder name must end with ".vst3" — that is
-             how DAWs locate VST3 plugins.
-
-          3. Copy the Pejvak_RVB.clap FILE to:
-
-               C:\Program Files\Common Files\CLAP\
-
-          4. Open your DAW and rescan plugins.
-
-          REMOVING
-          --------
-          Simply delete the two paths above.
-
-          If Windows Defender warns about the files, right-click the
-          extracted folder and choose Properties > Unblock. Or run
-          in PowerShell as administrator:
-
-              Get-ChildItem -Recurse | Unblock-File
-
-          For updates, use the plugin's built-in "Check for updates"
-          menu, or visit:
-              https://github.com/Pejvak-DSP/PejvakRVB/releases
-          "@
-          Set-Content -Path "$portable_dir\README.txt" -Value $readme -Encoding UTF8
-
-          Compress-Archive -Path "$portable_dir\*" `
-                           -DestinationPath "PEJVAK-RVB-windows-x64-portable.zip" `
-                           -Force
-
-          Get-Item "PEJVAK-RVB-windows-x64-portable.zip" | Select-Object Name, Length
-          if (-not (Test-Path -LiteralPath "installer-output\PEJVAK-RVB-windows-x64-setup.exe" -PathType Leaf)) {
-            Write-Error "Installer output missing"
-            exit 1
-          }
-          if (-not (Test-Path -LiteralPath "PEJVAK-RVB-windows-x64-portable.zip" -PathType Leaf)) {
-            Write-Error "Portable ZIP missing"
-            exit 1
-          }
-
-          $zip = "PEJVAK-RVB-windows-x64-portable.zip"
-          if ((Get-Item -LiteralPath $zip).Length -le 0) {
-            Write-Error "Portable ZIP is empty"
-            exit 1
-          }
-          $extractDir = Join-Path $env:RUNNER_TEMP "pejvak-portable-zip-check"
-          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
-          Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
-          if (-not (Test-Path -LiteralPath (Join-Path $extractDir "Pejvak_RVB.vst3") -PathType Container)) {
-            Write-Error "Portable ZIP is missing expected bundle directory: Pejvak_RVB.vst3"
-            exit 1
-          }
-          $portableRequired = @(
-            "Pejvak_RVB.vst3\Contents\x86_64-win\Pejvak_RVB.vst3",
-            "Pejvak_RVB.clap",
-            "README.txt"
-          )
-          foreach ($rel in $portableRequired) {
-            $f = Join-Path $extractDir $rel
-            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
-              Write-Error "Portable ZIP is missing expected file: $rel"
-              exit 1
-            }
-            if ((Get-Item -LiteralPath $f).Length -le 0) {
-              Write-Error "Portable ZIP file is empty: $rel"
-              exit 1
-            }
-          }
-          Remove-Item -LiteralPath $extractDir -Recurse -Force
-          Write-Host "Portable ZIP integrity and contents verified."
-
       - uses: actions/upload-artifact@v5
         with:
           name: windows-bundle
           path: |
             installer-output/PEJVAK-RVB-windows-x64-setup.exe
-            PEJVAK-RVB-windows-x64-portable.zip
 
   # ==========================================================================
-  # macOS Build & PKG Installer + Portable
+  # macOS Build & PKG Installer
   # ==========================================================================
   build-macos:
     name: Build macOS
     needs: [test, test-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
 
@@ -600,133 +503,29 @@ jobs:
           codesign -dv "$BUNDLE_DIR/Pejvak_RVB.clap" 2>&1 | head -5
           echo "Builds are ad-hoc signed for free distribution and are NOT notarized by Apple."
 
-      - name: Create Portable ZIP
-        run: |
-          mkdir -p portable
-          cp -R "$BUNDLE_DIR/Pejvak_RVB.vst3" portable/
-          cp -R "$BUNDLE_DIR/Pejvak_RVB.clap" portable/
-
-          xattr -cr "portable/Pejvak_RVB.vst3"
-          xattr -cr "portable/Pejvak_RVB.clap"
-
-          cat > portable/README.txt <<'EOF'
-          PEJVAK RVB — macOS Portable (Universal Binary)
-          ==============================================
-
-          This is the portable version of the PEJVAK RVB plugin.
-          It runs natively on both Apple Silicon and Intel Macs.
-
-          SIGNING STATUS
-          --------------
-          This build is ad-hoc signed for free distribution and is NOT
-          notarized by Apple. It is not Developer ID signed.
-
-          MANUAL INSTALLATION
-          -------------------
-          1. Create the plugin folders if they do not exist:
-
-               ~/Library/Audio/Plug-Ins/VST3/
-               ~/Library/Audio/Plug-Ins/CLAP/
-
-             Or, for a system-wide install:
-
-               /Library/Audio/Plug-Ins/VST3/
-               /Library/Audio/Plug-Ins/CLAP/
-               (requires sudo)
-
-          2. Copy Pejvak_RVB.vst3 to:
-               ~/Library/Audio/Plug-Ins/VST3/
-
-          3. Copy Pejvak_RVB.clap to:
-               ~/Library/Audio/Plug-Ins/CLAP/
-
-          4. Open your DAW and rescan plugins.
-
-          REMOVING
-          --------
-          Simply delete the two files above.
-
-          macOS GATEKEEPER NOTE
-          ---------------------
-          If macOS shows "cannot be opened because the developer
-          cannot be verified", open System Settings > Privacy &
-          Security > "Open Anyway". This is only necessary once.
-
-          Or remove the quarantine flag manually in Terminal:
-
-              xattr -dr com.apple.quarantine \
-                ~/Library/Audio/Plug-Ins/VST3/Pejvak_RVB.vst3
-              xattr -dr com.apple.quarantine \
-                ~/Library/Audio/Plug-Ins/CLAP/Pejvak_RVB.clap
-
-          For updates, use the plugin's built-in "Check for updates"
-          menu, or visit:
-              https://github.com/Pejvak-DSP/PejvakRVB/releases
-          EOF
-
-          ditto -c -k --sequesterRsrc --keepParent portable \
-            PEJVAK-RVB-macos-universal-portable.zip
-
-          ZIP="PEJVAK-RVB-macos-universal-portable.zip"
-          ls -lh "$ZIP"
-          if [ ! -s "$ZIP" ]; then
-            echo "ERROR: macOS portable ZIP is missing or empty: $ZIP"
-            exit 1
-          fi
-          if ! unzip -t "$ZIP" >/dev/null; then
-            echo "ERROR: macOS portable ZIP failed integrity test"
-            exit 1
-          fi
-          ZIP_ENTRIES=$(unzip -Z1 "$ZIP")
-          printf '%s\n' "$ZIP_ENTRIES"
-          for required in \
-            "portable/Pejvak_RVB.vst3/" \
-            "portable/Pejvak_RVB.clap/"; do
-            if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fq "$required"; then
-              echo "ERROR: macOS portable ZIP is missing expected bundle: $required"
-              exit 1
-            fi
-          done
-          for required in \
-            "portable/Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB" \
-            "portable/Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB" \
-            "portable/README.txt"; do
-            if ! printf '%s\n' "$ZIP_ENTRIES" | grep -Fxq "$required"; then
-              echo "ERROR: macOS portable ZIP is missing expected file: $required"
-              exit 1
-            fi
-          done
-          ZIP_CHECK_DIR=$(mktemp -d "$RUNNER_TEMP/pejvak-macos-zip.XXXXXX")
-          unzip -q "$ZIP" -d "$ZIP_CHECK_DIR"
-          for required in \
-            "portable/Pejvak_RVB.vst3/Contents/MacOS/Pejvak_RVB" \
-            "portable/Pejvak_RVB.clap/Contents/MacOS/Pejvak_RVB" \
-            "portable/README.txt"; do
-            if [ ! -s "$ZIP_CHECK_DIR/$required" ]; then
-              echo "ERROR: macOS portable ZIP extracted file missing or empty: $required"
-              exit 1
-            fi
-          done
-          rm -rf "$ZIP_CHECK_DIR"
-          echo "macOS portable ZIP integrity and contents verified."
-
       - name: Create PKG payload
         run: |
           # NOTE: The PKG installs system-wide to /Library/Audio/Plug-Ins/.
           # This requires administrator privileges (the standard macOS
           # installer prompt handles that automatically).
-          #
-          # For per-user installation (~/Library/Audio/Plug-Ins/), users
-          # should use the portable ZIP instead and copy the files
-          # manually — that path is documented in the ZIP's README.txt.
           mkdir -p payload/Library/Audio/Plug-Ins/VST3
           mkdir -p payload/Library/Audio/Plug-Ins/CLAP
-          cp -R "portable/Pejvak_RVB.vst3" payload/Library/Audio/Plug-Ins/VST3/
-          cp -R "portable/Pejvak_RVB.clap" payload/Library/Audio/Plug-Ins/CLAP/
+          cp -R "$BUNDLE_DIR/Pejvak_RVB.vst3" payload/Library/Audio/Plug-Ins/VST3/
+          cp -R "$BUNDLE_DIR/Pejvak_RVB.clap" payload/Library/Audio/Plug-Ins/CLAP/
 
       - name: Build component PKG
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "ERROR: invalid package version: $VERSION"
+            exit 1
+          fi
           pkgbuild --root payload \
                    --identifier com.pejvakdsp.rvb \
                    --version "$VERSION" \
@@ -734,8 +533,18 @@ jobs:
                    PEJVAK-RVB-component.pkg
 
       - name: Create installer resources
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "ERROR: invalid package version: $VERSION"
+            exit 1
+          fi
           mkdir -p resources
           cat > resources/welcome.html <<'HTML'
           <!DOCTYPE html>
@@ -758,9 +567,7 @@ jobs:
           <div class="note">
             <strong>Note:</strong> System-wide installation requires
             administrator privileges. The macOS installer will prompt
-            for your password. If you prefer a per-user installation
-            (in <code>~/Library/Audio/Plug-Ins/</code>), download the
-            portable ZIP from the Releases page instead.
+            for your password.
           </div>
           <p>Rescan plugins in your DAW. The plugin appears as <strong>PEJVAK RVB</strong>.</p>
           </body></html>
@@ -794,7 +601,7 @@ jobs:
                        --resources resources \
                        "$PKG"
           ls -lh "$PKG"
-          for f in "$PKG" PEJVAK-RVB-macos-universal-portable.zip; do
+          for f in "$PKG"; do
             if [ ! -s "$f" ]; then
               echo "ERROR: expected macOS artifact missing or empty: $f"
               exit 1
@@ -920,7 +727,6 @@ jobs:
           name: macos-bundle
           path: |
             PEJVAK-RVB-macos-universal.pkg
-            PEJVAK-RVB-macos-universal-portable.zip
 
   # ==========================================================================
   # Linux Build & DEB + tar.gz (tar.gz IS the portable version)
@@ -928,7 +734,7 @@ jobs:
   build-linux:
     name: Build Linux
     needs: [test, test-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -971,8 +777,18 @@ jobs:
           find target/bundled -maxdepth 4 -type f | sort
 
       - name: Create DEB package
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "ERROR: invalid package version: $VERSION"
+            exit 1
+          fi
           mkdir -p deb/DEBIAN deb/usr/lib/vst3 deb/usr/lib/clap
           cp -R "target/bundled/Pejvak_RVB.vst3" deb/usr/lib/vst3/
           cp -R "target/bundled/Pejvak_RVB.clap" deb/usr/lib/clap/
@@ -1285,12 +1101,13 @@ jobs:
   # ==========================================================================
   # Create / update GitHub Release from Windows + Linux artifacts.
   # macOS is deliberately independent so a macOS runner outage cannot block
-  # the Windows/Linux release.
+  # the Windows/Linux release; upload-macos appends the PKG and verifies the
+  # complete final asset set.
   # ==========================================================================
   release:
     name: Create GitHub Release (Windows + Linux)
     needs: [test, test-windows, build-windows, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1317,7 +1134,6 @@ jobs:
 
           expected=(
             "PEJVAK-RVB-windows-x64-setup.exe"
-            "PEJVAK-RVB-windows-x64-portable.zip"
             "PEJVAK-RVB-linux-x64.deb"
             "PEJVAK-RVB-linux-x64.tar.gz"
           )
@@ -1396,6 +1212,8 @@ jobs:
           fi
           cat release-notes.md
 
+      # Minisign2 sidecars are signed offline and uploaded manually after CI.
+      # This workflow must never create, copy, or fabricate .minisig2 files.
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1433,13 +1251,14 @@ jobs:
           fi
 
   # ==========================================================================
-  # Add macOS assets to the same Release if the macOS build succeeds.
-  # This job does not block the Windows/Linux release.
+  # Add macOS assets to the same Release if the macOS build succeeds, then
+  # verify the complete release asset set. This job does not block the
+  # Windows/Linux release.
   # ==========================================================================
   upload-macos:
     name: Add macOS assets to GitHub Release
     needs: [release, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.build-macos.result == 'success'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1457,7 +1276,6 @@ jobs:
         run: |
           expected=(
             "PEJVAK-RVB-macos-universal.pkg"
-            "PEJVAK-RVB-macos-universal-portable.zip"
           )
 
           for name in "${expected[@]}"; do
@@ -1470,8 +1288,32 @@ jobs:
 
           gh release upload "$RELEASE_TAG" \
             "artifacts/macos/PEJVAK-RVB-macos-universal.pkg" \
-            "artifacts/macos/PEJVAK-RVB-macos-universal-portable.zip" \
             --clobber \
             --repo "$GITHUB_REPOSITORY"
 
           echo "macOS assets uploaded to $RELEASE_TAG."
+
+      - name: Verify final release asset set
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          expected=(
+            "PEJVAK-RVB-windows-x64-setup.exe"
+            "PEJVAK-RVB-macos-universal.pkg"
+            "PEJVAK-RVB-linux-x64.deb"
+            "PEJVAK-RVB-linux-x64.tar.gz"
+            "CHANGELOG.md"
+          )
+
+          asset_names=$(gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name')
+
+          for name in "${expected[@]}"; do
+            if ! printf '%s\n' "$asset_names" | grep -Fxq "$name"; then
+              echo "ERROR: final release asset missing: $name"
+              exit 1
+            fi
+          done
+          echo "Final release assets verified: ${expected[*]}"

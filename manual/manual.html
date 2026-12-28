@@ -531,7 +531,7 @@ mark.hit.current {
   <li><strong>ILLUSION</strong> — a granular cloud with pitched overtones and eight techniques that keep it click-free.</li>
   <li><strong>Velvet-Noise VFDN</strong> — a sparse diffusion stage inside the CloudSeed engine.</li>
   <li><strong>Undo / Redo</strong> — 50 steps with parameter-name tooltips.</li>
-  <li><strong>Check for Updates</strong> — built-in updater with SHA-256 verified installer downloads.</li>
+  <li><strong>Check for Updates</strong> — built-in updater with Minisign2 and SHA-256 verified downloads.</li>
   <li><strong>100 factory presets</strong> across 16 categories.</li>
 </ul>
 </section>
@@ -539,7 +539,7 @@ mark.hit.current {
 <!-- ============ 2. INSTALLATION ============ -->
 <section id="install">
 <h2>2. Installation</h2>
-<p>Download the installer for your platform from the <a href="https://github.com/Pejvak-DSP/PejvakRVB/releases" target="_blank" rel="noopener">GitHub Releases</a> page. Every release ships a native installer that handles the platform-specific quirks (Mark-of-the-Web on Windows, Gatekeeper on macOS) automatically.</p>
+<p>Download the release asset for your platform from the <a href="https://github.com/Pejvak-DSP/PejvakRVB/releases" target="_blank" rel="noopener">GitHub Releases</a> page. Windows and macOS ship installers only, handling the platform-specific quirks (Mark-of-the-Web on Windows, Gatekeeper on macOS) automatically. Linux ships a <code>.deb</code> package for Debian/Ubuntu and a <code>.tar.gz</code> archive for other distributions.</p>
 
 <h3>Windows</h3>
 <p>Download and run <code>PEJVAK-RVB-windows-x64-setup.exe</code>. The self-extracting installer:</p>
@@ -556,12 +556,10 @@ C:\Program Files\Common Files\CLAP\Pejvak_RVB.clap</div>
 <div class="note">
 If Windows SmartScreen shows a warning about the installer, click
 <strong>More info → Run anyway</strong>. The installer is not yet
-Authenticode-signed; the SHA-256 verification in the built-in updater
+Authenticode-signed; the Minisign2 and SHA-256 verification in the built-in updater
 guarantees integrity even without code signing. The SmartScreen warning
 will disappear once the installer receives a code-signing certificate.
 </div>
-
-<p>A <strong>portable ZIP</strong> (<code>PEJVAK-RVB-windows-x64-portable.zip</code>) is also published for users without administrator rights. Extract it and copy the two files manually — the bundled <code>README.txt</code> documents the exact paths.</p>
 
 <h3>macOS (Universal Binary)</h3>
 <p>Download and double-click <code>PEJVAK-RVB-macos-universal.pkg</code>. This is a standard Apple package installer that:</p>
@@ -576,44 +574,26 @@ will disappear once the installer receives a code-signing certificate.
 <p>The package is <strong>universal</strong> — it runs natively on both Apple Silicon (M1/M2/M3/M4) and Intel Macs. No Rosetta required.</p>
 
 <div class="note">
-Prefer a per-user install (in <code>~/Library/Audio/Plug-Ins/</code>) or
-do not want to enter an admin password? Download
-<code>PEJVAK-RVB-macos-universal-portable.zip</code> instead and copy
-the two bundles manually — the included <code>README.txt</code>
-documents the exact paths and how to strip the Gatekeeper quarantine
-flag.
-</div>
-
-<div class="note">
-If macOS still blocks the plugin the first time you load it in your DAW
-after a manual ZIP install: <strong>System Settings → Privacy &amp;
-Security → "Open Anyway"</strong>. This is only necessary once. The
-PKG installer handles this automatically; the warning mainly concerns
-users of the portable ZIP.
+If macOS blocks the plugin the first time you load it in your DAW:
+<strong>System Settings → Privacy &amp; Security → "Open Anyway"</strong>.
+This is only necessary once.
 </div>
 
 <h3>Linux</h3>
-<p>Two packages are published:</p>
-<ul>
-  <li><code>PEJVAK-RVB-linux-x64.deb</code> — for Debian / Ubuntu. Install with <code>sudo dpkg -i</code>.</li>
-  <li><code>PEJVAK-RVB-linux-x64.tar.gz</code> — portable archive. Extract and copy the two bundles manually.</li>
-</ul>
-<p>Manual install from the tarball:</p>
-<div class="diagram"># VST3
-mkdir -p ~/.vst3/Pejvak_RVB.vst3/Contents/x86_64-linux
-cp "Pejvak_RVB.vst3/Contents/x86_64-linux/Pejvak_RVB.so" \
-   ~/.vst3/Pejvak_RVB.vst3/Contents/x86_64-linux/
-
-# CLAP
-mkdir -p ~/.clap
+<p><strong>Debian / Ubuntu:</strong> download <code>PEJVAK-RVB-linux-x64.deb</code> and install it with <code>sudo apt install ./PEJVAK-RVB-linux-x64.deb</code>, then rescan plugins in your DAW (or restart it).</p>
+<p><strong>Other distributions (Fedora, Arch, etc.):</strong> download <code>PEJVAK-RVB-linux-x64.tar.gz</code> and install it manually:</p>
+<div class="diagram">tar -xzf PEJVAK-RVB-linux-x64.tar.gz
+mkdir -p ~/.vst3 ~/.clap
+cp -R Pejvak_RVB.vst3 ~/.vst3/
 cp Pejvak_RVB.clap ~/.clap/</div>
-<p>Then rescan plugins in your DAW (or restart it).</p>
+<p>This places the plugins at <code>~/.vst3/Pejvak_RVB.vst3/</code> and <code>~/.clap/Pejvak_RVB.clap</code>. For a system-wide install (requires <code>sudo</code>), copy them to <code>/usr/lib/vst3/Pejvak_RVB.vst3/</code> and <code>/usr/lib/clap/Pejvak_RVB.clap</code> instead, then rescan plugins in your DAW.</p>
 
 <div class="note">
-The Linux build is compiled against the current Ubuntu LTS toolchain. It
-requires the standard <code>libx11</code>, <code>libxcb</code>,
-<code>libgl1</code>, and <code>libasound2</code> packages, which are
-almost always present on a desktop system.
+The Linux build is compiled against the current Ubuntu LTS toolchain. The
+<code>.deb</code> package declares its runtime dependencies automatically; the
+<code>.tar.gz</code> archive requires the standard <code>libx11</code>,
+<code>libxcb</code>, <code>libgl1</code>, and <code>libasound2</code> packages,
+which are almost always present on a desktop system.
 </div>
 
 <h3>Updating</h3>
@@ -621,8 +601,8 @@ almost always present on a desktop system.
 <ol>
   <li>Query the GitHub Releases API and compare the remote tag against the installed version.</li>
   <li>Show the release notes for any newer version.</li>
-  <li>Download the appropriate installer for your platform (with SHA-256 verification).</li>
-  <li>Offer a button to run the installer once you have closed your DAW.</li>
+  <li>Download the appropriate asset for your platform (with Minisign2 and SHA-256 verification). On Linux it prefers <code>.deb</code> and falls back to <code>.tar.gz</code> for non-Debian distributions.</li>
+  <li>Offer a button to open the installer once you have closed your DAW. For the Linux <code>.tar.gz</code> fallback, the verified archive is saved for manual extraction as described above.</li>
 </ol>
 <p>See <a href="#check-updates">§4.5</a> for details.</p>
 
@@ -804,13 +784,14 @@ Loading a preset from an older version is safe: the XML format is append-only, a
 <p>Select <strong>☰ → Check for updates</strong> to open the updater. It performs four steps:</p>
 <ol>
   <li><strong>Check</strong> — queries <code>https://api.github.com/repos/Pejvak-DSP/PejvakRVB/releases/latest</code>, compares the tag against the installed version, and shows the release notes for any newer version.</li>
-  <li><strong>Download</strong> — pulls the installer for the current platform:
+  <li><strong>Download</strong> — pulls the asset for the current platform:
     <div class="diagram">Windows: PEJVAK-RVB-windows-x64-setup.exe
 macOS:   PEJVAK-RVB-macos-universal.pkg
-Linux:   PEJVAK-RVB-linux-x64.deb (or .tar.gz on non-Debian)</div>
+Linux:   PEJVAK-RVB-linux-x64.deb (preferred)
+         PEJVAK-RVB-linux-x64.tar.gz (fallback for non-Debian distributions)</div>
   </li>
-  <li><strong>Verify</strong> — computes the SHA-256 of the downloaded file as it streams, then compares it against the immutable digest published by GitHub. A mismatch deletes the partial file and refuses the install. A release that does not carry a digest is also rejected.</li>
-  <li><strong>Install</strong> — shows a <em>Open Installer</em> button. You must tick an explicit confirmation checkbox before the plugin will run a downloaded binary.</li>
+  <li><strong>Verify</strong> — downloads the exact companion <code>&lt;asset&gt;.minisig2</code> signature and verifies it against the pinned SLH-DSA public key, then computes the SHA-256 of the downloaded file as it streams and compares it against the immutable digest published by GitHub. A missing or invalid signature, a missing digest, or a SHA-256 mismatch deletes the partial file and refuses the install.</li>
+  <li><strong>Install</strong> — shows an <em>Open Installer</em> button. You must tick an explicit confirmation checkbox before the plugin will run a downloaded binary. For the Linux <code>.tar.gz</code> fallback, treat the downloaded archive as a manual install and extract it using the commands in §2.</li>
 </ol>
 
 <div class="warn">
@@ -823,6 +804,7 @@ replace it until the host has released the file handle.
 The updater is designed to be safe by default:
 <ul>
   <li><strong>HTTPS-only</strong> requests — a malicious mirror cannot downgrade the connection to plaintext.</li>
+  <li><strong>Pinned Minisign2 verification</strong> — every asset requires an exact companion <code>&lt;asset&gt;.minisig2</code> signature verified against the pinned SLH-DSA public key.</li>
   <li><strong>SHA-256 verification</strong> against GitHub's immutable digest.</li>
   <li><strong>Explicit confirmation</strong> before launching the installer.</li>
 </ul>
@@ -1265,14 +1247,15 @@ Placing SHIMMER last produces a smooth, top-down wash. Placing it first adds the
 
 <h3>Check for Updates fails</h3>
 <ul>
-  <li><strong>"No internet connection"</strong> — the updater needs to reach <code>api.github.com</code>. Check your firewall or proxy settings.</li>
-  <li><strong>"No installer found for this platform"</strong> — this release does not ship an asset matching your OS. Use the <em>Open Releases Page</em> fallback and install manually.</li>
+  <li><strong>"Update check failed: HTTP error: …"</strong> — the updater could not reach <code>api.github.com</code>. Check your internet connection, firewall, or proxy settings.</li>
+  <li><strong>"No complete signed installer or SHA-256 digest found — use the releases page."</strong> — this release does not ship an asset matching your OS, its companion <code>.minisig2</code> sidecar is missing, or the SHA-256 digest is unavailable. Use the <em>Open Releases Page</em> fallback and install manually once the sidecar is available.</li>
+  <li><strong>"Detached signature is invalid" / "Minisign2 signature verification failed"</strong> — the downloaded <code>.minisig2</code> sidecar is malformed or does not match the downloaded asset (or was not created with the pinned key). Download from the GitHub Releases page directly once a valid sidecar is available.</li>
   <li><strong>"SHA-256 mismatch"</strong> — the download was corrupted or tampered with. Try again. If it fails repeatedly, download from the GitHub Releases page directly.</li>
   <li><strong>"No SHA-256 digest available"</strong> — the release predates GitHub's digest field. This is a rare case; install manually.</li>
 </ul>
 
 <h3>macOS: "Plugin cannot be opened because the developer cannot be verified"</h3>
-<p>This is standard Gatekeeper behaviour for unsigned binaries. The PKG installer already handles the quarantine attribute, but if your DAW still blocks the plugin after a manual ZIP install:</p>
+<p>This is standard Gatekeeper behaviour for unsigned binaries. The PKG installer already handles the quarantine attribute, but if your DAW still blocks the plugin:</p>
 <ul>
   <li>Open <strong>System Settings</strong> → <strong>Privacy &amp; Security</strong>.</li>
   <li>Scroll down to the security section. You should see a message about <code>PEJVAK RVB</code> being blocked.</li>
@@ -1282,7 +1265,7 @@ Placing SHIMMER last produces a smooth, top-down wash. Placing it first adds the
 
 <h3>macOS: plugin does not appear in the DAW after installation</h3>
 <ul>
-  <li>Confirm the PKG installed the plugin to <code>/Library/Audio/Plug-Ins/VST3/</code> (system) or <code>~/Library/Audio/Plug-Ins/VST3/</code> (user, after a manual ZIP install).</li>
+  <li>Confirm the PKG installed the plugin to <code>/Library/Audio/Plug-Ins/VST3/</code>.</li>
   <li>Some DAWs (Ableton, Reaper, Bitwig) require you to add the folder to their plugin search path manually.</li>
   <li>Rescan plugins from the DAW's preferences. On Logic Pro, use <strong>Logic Pro → Settings → Plug-in Manager</strong> and click <strong>Reset &amp; Rescan Selection</strong>.</li>
 </ul>
