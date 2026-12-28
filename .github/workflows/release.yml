@@ -94,7 +94,7 @@ jobs:
   build-windows:
     name: Build Windows
     needs: [test, test-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -246,8 +246,19 @@ jobs:
         shell: pwsh
         env:
           APP_VERSION_RAW: ${{ github.ref_name }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          $env:APP_VERSION = $env:APP_VERSION_RAW.TrimStart('v')
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            $cargoToml = Get-Content -Raw -LiteralPath "Pejvak_RVB\Cargo.toml"
+            $versionMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+            if (-not $versionMatch.Success) {
+              Write-Error "Could not read package version from Pejvak_RVB\Cargo.toml"
+              exit 1
+            }
+            $env:APP_VERSION = $versionMatch.Groups[1].Value
+          } else {
+            $env:APP_VERSION = $env:APP_VERSION_RAW.TrimStart('v')
+          }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             $iscc = (Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue |
@@ -329,7 +340,7 @@ jobs:
   build-macos:
     name: Build macOS
     needs: [test, test-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -504,7 +515,15 @@ jobs:
 
       - name: Build component PKG
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            VERSION="$(sed -nE 's/^version = "([^"]+)".*/\1/p' Pejvak_RVB/Cargo.toml | head -n1)"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "ERROR: invalid package version: $VERSION"
+            exit 1
+          fi
           pkgbuild --root payload \
                    --identifier com.pejvakdsp.rvb \
                    --version "$VERSION" \
@@ -703,7 +722,7 @@ jobs:
   build-linux:
     name: Build Linux
     needs: [test, test-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -1066,7 +1085,7 @@ jobs:
   release:
     name: Create GitHub Release (Windows + Linux)
     needs: [test, test-windows, build-windows, build-linux]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1217,7 +1236,7 @@ jobs:
   upload-macos:
     name: Add macOS assets to GitHub Release
     needs: [release, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.build-macos.result == 'success'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.release.result == 'success' && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
