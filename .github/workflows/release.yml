@@ -541,7 +541,7 @@ jobs:
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
             echo "ERROR: invalid package version: $VERSION"
             exit 1
           fi
@@ -785,7 +785,7 @@ jobs:
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
             echo "ERROR: invalid package version: $VERSION"
             exit 1
           fi
