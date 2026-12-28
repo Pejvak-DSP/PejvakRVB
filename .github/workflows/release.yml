@@ -1,4 +1,5 @@
-name: ${{ github.event_name == 'pull_request' && 'PR Validation' || github.event_name == 'workflow_dispatch' && 'Manual Validation' || 'Release' }}
+name: Build and Release
+run-name: ${{ github.event_name == 'pull_request' && format('PR Validation · {0}', github.event.pull_request.title) || github.event_name == 'workflow_dispatch' && 'Manual Validation' || format('Release · {0}', github.ref_name) }}
 
 on:
   push:
